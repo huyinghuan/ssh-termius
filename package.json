@@ -1,0 +1,53 @@
+{
+  "name": "ssh-termius",
+  "version": "0.1.0",
+  "description": "A terminal SSH host picker and two-endpoint SFTP browser inspired by Termius.",
+  "keywords": [
+    "ssh",
+    "sftp",
+    "tui",
+    "terminal",
+    "termius",
+    "openssh"
+  ],
+  "author": "huyinghuan",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/huyinghuan/ssh-termius.git"
+  },
+  "bugs": {
+    "url": "https://github.com/huyinghuan/ssh-termius/issues"
+  },
+  "homepage": "https://github.com/huyinghuan/ssh-termius#readme",
+  "bin": {
+    "sshtui": "npm/launcher.js"
+  },
+  "files": [
+    "npm/",
+    "dist/",
+    "docs/",
+    "README.md",
+    "LICENSE"
+  ],
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build:npm": "sh scripts/build-npm.sh",
+    "prepack": "npm run build:npm",
+    "test": "node --check npm/launcher.js && sh -n scripts/build-npm.sh"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "packageManager": "npm@11"
+}

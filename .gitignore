@@ -1,0 +1,16 @@
+# Local binaries and build artifacts
+/bin/
+/dist/
+/sshtui
+
+# Node/npm
+/node_modules/
+/npm-debug.log*
+/.npm/
+*.tgz
+
+# Test artifacts
+*.test
+
+# macOS
+.DS_Store

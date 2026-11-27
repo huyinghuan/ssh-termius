@@ -1,0 +1,103 @@
+package appconfig
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestDefaults(t *testing.T) {
+	home := t.TempDir()
+	cfg := Defaults(home)
+	if cfg.SSHConfig != filepath.Join(home, ".ssh", "config") {
+		t.Errorf("ssh config = %q", cfg.SSHConfig)
+	}
+	if !cfg.Mouse || !cfg.ReturnAfterConnect {
+		t.Error("expected mouse and return-after-connect defaults")
+	}
+	if !cfg.Filter.HideGitLike || !cfg.Filter.HideUserGit {
+		t.Error("expected git filter defaults")
+	}
+	if len(cfg.Filter.GitDomains) == 0 {
+		t.Error("expected git domains")
+	}
+}
+
+func TestLoadOverrides(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	path := filepath.Join(home, "config.toml")
+	content := `
+ssh_config = "~/custom/ssh_config"
+ssh_binary = "/usr/bin/ssh"
+sort = "alpha"
+mouse = false
+return_after_connect = false
+extra_args = ["-o", "ServerAliveInterval=15"]
+
+[filter]
+hide_git_like = true
+hide_user_git = false
+git_domains = ["example.com"]
+force_show = ["prod-*"]
+
+[sftp]
+transfer_workers = 99
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SSHConfig != filepath.Join(home, "custom/ssh_config") {
+		t.Errorf("ssh config = %q", cfg.SSHConfig)
+	}
+	if !cfg.SSHConfigExplicit {
+		t.Error("custom ssh_config should be explicit")
+	}
+	if cfg.Sort != "alpha" || cfg.Mouse || cfg.ReturnAfterConnect {
+		t.Errorf("unexpected config: %#v", cfg)
+	}
+	if cfg.Filter.HideUserGit {
+		t.Error("hide_user_git should be false")
+	}
+	if len(cfg.Filter.GitDomains) != 1 || cfg.Filter.GitDomains[0] != "example.com" {
+		t.Errorf("domains = %#v", cfg.Filter.GitDomains)
+	}
+	if cfg.SFTP.TransferWorkers != 4 {
+		t.Errorf("workers should be clamped to 4, got %d", cfg.SFTP.TransferWorkers)
+	}
+}
+
+func TestMissingFiles(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
+	cfg, err := Load("", "")
+	if err != nil {
+		t.Fatalf("missing default config should not fail: %v", err)
+	}
+	if cfg.SSHBinary != "ssh" {
+		t.Errorf("ssh binary = %q", cfg.SSHBinary)
+	}
+
+	if _, err := Load(filepath.Join(home, "missing.toml"), ""); err == nil {
+		t.Fatal("explicit missing config should fail")
+	}
+}
+
+func TestExpandHome(t *testing.T) {
+	home := "/users/test"
+	cases := map[string]string{
+		"~":             home,
+		"~/a":           filepath.Join(home, "a"),
+		"/absolute":     "/absolute",
+		"relative/path": "relative/path",
+	}
+	for in, want := range cases {
+		if got := ExpandHome(in, home); got != want {
+			t.Errorf("ExpandHome(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

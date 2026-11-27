@@ -1,0 +1,347 @@
+# ssh-termius
+
+[![npm](https://img.shields.io/npm/v/ssh-termius.svg)](https://www.npmjs.com/package/ssh-termius)
+[![license](https://img.shields.io/npm/l/ssh-termius.svg)](LICENSE)
+
+A terminal SSH host picker and two-endpoint SFTP browser inspired by Termius.
+It reads your OpenSSH config, shows hosts as grouped cards, and hands the
+terminal over to native `ssh` for interactive sessions. SFTP runs in the TUI,
+with OpenSSH handling authentication and `pkg/sftp` handling file operations.
+
+> **P0 complete** — host cards, terminal connections, SFTP endpoint selection,
+> copy transfers, queue/progress, conflict handling, and new-folder creation are
+> implemented. Delete/rename and the P1 roadmap are not.
+
+## Contents
+
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Hosts](#hosts)
+- [SFTP](#sftp)
+- [Keys](#keys)
+- [Configuration](#configuration)
+- [Architecture](#architecture)
+- [Development](#development)
+- [Releasing](#releasing)
+- [Security](#security)
+- [Limitations](#limitations)
+- [License](#license)
+
+## Install
+
+### npm (recommended)
+
+```bash
+npm install -g ssh-termius
+sshtui
+```
+
+Or run without a global install:
+
+```bash
+npx ssh-termius
+```
+
+The npm package bundles prebuilt binaries for macOS and Linux on `arm64` and
+`x64`. Node.js 18+ is required only for the launcher.
+
+### Build from source
+
+Requirements: Go 1.26+, OpenSSH, macOS or Linux.
+
+```bash
+go install ./cmd/sshtui
+# or
+make build
+./bin/sshtui
+```
+
+To build the npm package locally:
+
+```bash
+npm run build:npm
+npx .
+```
+
+## Quick start
+
+```bash
+sshtui
+```
+
+1. Choose a host from the **Hosts** tab.
+2. Press `Enter` to open a native ssh session.
+3. Switch to the **SFTP** tab with `Tab`, then choose the left and right
+   endpoints independently.
+4. Press `c` to copy the active side's selection to the other side.
+
+Opening SFTP never connects automatically. The host selected in Hosts is only a
+highlighted suggestion in the left picker.
+
+## Hosts
+
+- Reads `~/.ssh/config` and follows `Include` (globs, `~`, recursion, cycle
+  detection).
+- Shows literal host aliases with effective hostname, user, port, identity
+  files, and `ProxyJump`.
+- Cards are grouped by source config file name:
+  - `~/.ssh/config` → `config`
+  - `~/.ssh/config.d/work` → `work`
+  - same file name from different paths → one group
+- Group headers are simple horizontal rules; group order follows first
+  appearance.
+- Cards show alias, IP/hostname, user, and status badges.
+- Multiple cards per row; responsive 2–4 columns depending on terminal width.
+- Search across alias, hostname, and user.
+- Git-like hosts (GitHub/GitLab/etc.) are hidden automatically; press `a` to
+  reveal them.
+- Hosts using `ProxyCommand` are excluded; only common OpenSSH configurations
+  are supported. `ProxyJump` is supported.
+- Read-only SSH config; no keys or passwords are read.
+
+## SFTP
+
+- The SFTP tab is a workspace with **two independent endpoints**.
+- Each side can be:
+  - the local filesystem
+  - any SSH host from the config
+- Two distinct remote hosts are allowed; each gets its own OpenSSH
+  ControlMaster and SFTP session.
+- Selecting an endpoint is explicit: `Enter` confirms it. No connection happens
+  merely by opening the SFTP tab.
+- Fast connection failures stay in the SFTP error view. Press:
+  - `a`/`Enter` to run interactive ssh authentication in the terminal
+    (password, OTP, host key)
+  - `r` to retry the fast path
+  - `o` or `Esc` to choose the endpoint again
+- Native ssh handles agent, host keys, ProxyJump, and 2FA.
+- Dual-pane file browser at 80+ columns; single-pane fallback below 80.
+- Path jump (`Ctrl+L`), per-pane filter, dotfile toggle, refresh.
+- Multi-select with `Space`; copy files/directories recursively with `c`.
+- Transfer queue with progress, speed, ETA, cancellation, and background
+  execution while switching tabs.
+- Conflict policies: ask, overwrite, skip, automatic rename.
+- New-folder creation in either pane.
+- Atomic writes (temporary file + rename); symlinks and special files are
+  skipped.
+- `Ctrl+W` closes both sides; `q` returns to Hosts and keeps the sides in the
+  background.
+
+## Keys
+
+### Global
+
+| Key | Action |
+|---|---|
+| `Tab` / `Shift+Tab` | Next / previous top tab |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Alias for top-tab switching |
+| `1` / `2` / `3` | Hosts / SFTP / Transfers |
+| Mouse click | Switch tab |
+| `Ctrl+C` | Quit |
+
+### Hosts
+
+| Key | Action |
+|---|---|
+| `←/→`, `h/l` | Move one card |
+| `↑/↓`, `j/k` | Move one card row |
+| `g/G` | Top / bottom |
+| `PgUp/PgDn` | Page |
+| `/` | Search |
+| `Enter` | Connect terminal |
+| `a` | Show/hide git-like hosts |
+| `r` | Reload ssh config |
+| `w` | Show parse warnings |
+| `q` | Quit (confirms if SFTP is open) |
+| Double-click | Connect terminal |
+
+### SFTP
+
+| Key | Action |
+|---|---|
+| `←/→` / `Ctrl+O` | Switch active side |
+| `↑/↓`, `j/k` | Move; in a host picker, choose a host |
+| `PgUp/PgDn`, `g/G` | Page / top / bottom |
+| `Enter` | Choose endpoint / enter directory |
+| `Backspace` / `Ctrl+H` | Parent directory |
+| `Space` | Toggle selection |
+| `Ctrl+A` | Select all visible entries |
+| `c` | Copy selection to the other side |
+| `a` | Authenticate the failed active side in the terminal |
+| `o` | Re-choose the host for the active side |
+| `n` | New folder |
+| `/` | Filter current pane |
+| `h` | Show/hide dotfiles |
+| `r` | Refresh / retry |
+| `Ctrl+L` | Go to path |
+| `t` / `3` | Open transfer queue |
+| `Ctrl+W` | Close both sides (confirms if transfers active) |
+| `Esc` | Disconnect/reset the active side to its host picker |
+| `q` | Back to Hosts; sides stay in the background |
+| `w` | Parse warnings |
+
+### Transfers
+
+| Key | Action |
+|---|---|
+| `↑/↓` | Select job |
+| `c` | Cancel selected job |
+| `C` | Cancel all jobs |
+| `1` / `q` / `Esc` | Back to Hosts |
+
+## Configuration
+
+The app config is optional. Default path:
+
+```text
+~/.config/sshtui/config.toml
+```
+
+Example:
+
+```toml
+ssh_config = "~/.ssh/config"
+ssh_binary = "ssh"
+sort = "config"                    # config | alpha
+mouse = true
+connect_on_single_click = false
+return_after_connect = true
+extra_args = []                    # e.g. ["-o", "ServerAliveInterval=30"]
+
+[filter]
+hide_git_like = true
+hide_user_git = true
+git_domains = [
+  "github.com",
+  "gitlab.com",
+  "bitbucket.org",
+  "gitee.com",
+  "codeberg.org",
+  "ssh.dev.azure.com",
+  "vs-ssh.visualstudio.com",
+]
+force_show = []
+force_hide = []
+
+[sftp]
+enabled = true
+local_start = "cwd"                # cwd | home | absolute path | ~/path
+transfer_workers = 2               # 1-4
+conflict = "ask"                   # ask | overwrite | skip | rename
+show_hidden = false
+atomic = true                      # temporary file + rename
+control_persist = "10m"            # master crash fallback
+```
+
+`force_show` / `force_hide` match the alias or hostname and support `*` / `?`.
+`conflict = "rename"` means automatic conflict resolution, not a manual rename
+command.
+
+## Architecture
+
+The system design is in [`docs/system-design.md`](docs/system-design.md).
+
+```text
+Hosts tab ── Enter ── tea.ExecProcess(ssh alias)
+
+SFTP tab
+  ├─ Left endpoint picker ── Local filesystem or SSH host ── pane A
+  └─ Right endpoint picker ─ Local filesystem or SSH host ── pane B
+                         │
+                         └─ OpenSSH ControlMaster per remote
+                              └─ pkg/sftp.Client per remote
+                                   └─ Active side --c--> other side
+                                        └─ Transfers tab
+```
+
+- Terminal mode delegates the whole tty to native `ssh`.
+- SFTP uses `tea.ExecProcess` only for explicit interactive authentication.
+- The SFTP workspace and transfers are application-level state; switching tabs
+  does not cancel them.
+- `ProxyCommand` hosts are marked unsupported during resolution and never enter
+  the connectable list.
+- No shell command construction for local or remote paths; file operations use
+  APIs.
+
+## Development
+
+```bash
+go test ./...
+go test -race ./...
+go vet ./...
+make build
+```
+
+Optional local-sshd integration tests:
+
+```bash
+SSHTUI_TEST_SSH_CONFIG=/path/to/ssh_config \
+SSHTUI_TEST_SSH_ALIAS=test-host \
+go test ./internal/sftpsession ./internal/transfer -run Integration -v
+```
+
+The suite covers SSH config parsing, Include/first-match semantics, host
+filtering, command construction, card/group layout, core TUI behavior, SFTP
+endpoint state, transfer planning/conflicts/atomic writes, and local-sshd SFTP
+integration.
+
+### npm package layout
+
+```text
+package.json          # npm metadata and launcher entry
+npm/launcher.js       # selects the platform binary
+scripts/build-npm.sh  # cross-compiles macOS/Linux arm64/x64 binaries
+dist/                 # generated binaries (ignored by git)
+```
+
+`npm publish` runs `prepack` and builds `dist/` automatically.
+
+## Releasing
+
+Binaries are **not committed** to the repository. The release workflow builds
+them from source and includes them only in the npm tarball.
+
+1. Bump `version` in `package.json` and `VERSION` in `Makefile` if needed.
+2. Commit the change.
+3. Create and push a tag matching the package version:
+
+```bash
+git tag v0.1.0
+git push origin main
+git push origin v0.1.0
+```
+
+4. `.github/workflows/release.yml` runs on the tag:
+   - verifies the tag version matches `package.json`
+   - runs Go and npm checks
+   - cross-compiles macOS/Linux arm64/x64 binaries into `dist/` (not committed)
+   - publishes `ssh-termius` to npm with provenance
+
+The repository must have an `NPM_TOKEN` Actions secret with permission to publish
+the `ssh-termius` package. Locally, `npm login` is enough to run
+`npm publish --access public` manually.
+
+## Security
+
+- Passwords, OTPs, and passphrases are handled by native `ssh`, not this app.
+- The app does not read or copy private keys.
+- SSH config is read-only.
+- Commands are executed with argv, not through a shell.
+- Host key verification is left to OpenSSH; strict checking is not disabled.
+- ControlMaster socket directories are private (`0700`) and cleaned up on exit.
+- File deletion is not exposed in P0; transfer temp files are cleaned up on
+  failure/cancel.
+
+## Limitations
+
+- No delete/rename in P0 (P1).
+- No pause/resume, retry, or resume-after-interruption for transfers.
+- No built-in editor or file previews.
+- No Finder drag-and-drop.
+- One SFTP workspace with two endpoints; no arbitrary number of session tabs.
+- macOS/Linux only; Windows is not supported.
+- `ProxyCommand` is intentionally unsupported.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

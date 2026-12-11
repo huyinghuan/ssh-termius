@@ -13,6 +13,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = max(20, msg.Width)
 		m.height = max(8, msg.Height)
 		m.ensureCursorVisible()
+		m.scrollWarnings(0)
 		if s := m.sftp; s != nil {
 			h := m.sftpPaneBodyHeight(m.height)
 			s.left.pane.height = h
@@ -21,6 +22,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			s.right.pane.fixOffset()
 			s.left.fixChooseOffset(h)
 			s.right.fixChooseOffset(h)
+			s.fixTransferOffset(m.transfersBodyHeight())
 		}
 		return m, nil
 
@@ -69,6 +71,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.mouse {
 			return m, nil
 		}
+		if m.quitConfirm {
+			return m, nil
+		}
+		if m.showWarnings {
+			mouse := msg.Mouse()
+			switch mouse.Button {
+			case tea.MouseWheelUp:
+				m.scrollWarnings(-3)
+			case tea.MouseWheelDown:
+				m.scrollWarnings(3)
+			}
+			return m, nil
+		}
 		if m.activeTab != tabHosts {
 			return m.handleSFTPMouseWheel(msg)
 		}
@@ -97,6 +112,9 @@ func (m Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	if mouse.Button != tea.MouseLeft {
 		return m, nil
 	}
+	if m.hasBlockingModal() {
+		return m, nil
+	}
 
 	// Top tab bar is always on the first line.
 	if mouse.Y == 0 {
@@ -121,7 +139,7 @@ func (m Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	if mouse.Y < listTop {
+	if mouse.Y < listTop || mouse.Y >= listTop+m.listHeight() {
 		return m, nil
 	}
 	layout := m.buildHostLayout()
@@ -139,6 +157,7 @@ func (m Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 			now.Sub(m.lastClick) < 400*time.Millisecond &&
 			m.lastClickName == entry.Alias
 
+		m.searchFocused = false
 		m.cursor = pos.index
 		m.ensureCursorVisible()
 		m.lastClick = now
@@ -174,26 +193,39 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
-	if key == "tab" || key == "ctrl+tab" {
-		m.nextTab(1)
-		return m, m.activateTab(m.activeTab)
-	}
-	if key == "shift+tab" || key == "ctrl+shift+tab" {
-		m.nextTab(-1)
-		return m, m.activateTab(m.activeTab)
-	}
 
 	if m.showWarnings {
 		switch key {
-		case "w", "esc", "enter":
+		case "w", "esc", "enter", "q":
 			m.showWarnings = false
+		case "up", "k":
+			m.scrollWarnings(-1)
+		case "down", "j":
+			m.scrollWarnings(1)
+		case "pgup":
+			m.scrollWarnings(-max(1, m.listHeight()-1))
+		case "pgdown":
+			m.scrollWarnings(max(1, m.listHeight()-1))
+		case "home", "g":
+			m.warningOffset = 0
+		case "end", "G":
+			m.scrollWarnings(len(m.warnings))
 		case "1", "2", "3":
 			m.showWarnings = false
 			return m, m.activateTab(tabKind(int(key[0] - '1')))
-		case "q":
-			m.showWarnings = false
 		}
 		return m, nil
+	}
+
+	if !m.hasBlockingModal() {
+		if key == "tab" || key == "ctrl+tab" {
+			m.nextTab(1)
+			return m, m.activateTab(m.activeTab)
+		}
+		if key == "shift+tab" || key == "ctrl+shift+tab" {
+			m.nextTab(-1)
+			return m, m.activateTab(m.activeTab)
+		}
 	}
 
 	if m.activeTab == tabSFTP {
@@ -233,11 +265,9 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "pgdown":
 		m.movePage(1)
 	case "home", "g":
-		m.cursor = 0
-		m.ensureCursorVisible()
+		m.moveHome()
 	case "end", "G":
-		m.cursor = len(m.visible) - 1
-		m.ensureCursorVisible()
+		m.moveEnd()
 	case "enter":
 		return m, m.connect()
 	case "/":
@@ -255,6 +285,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "w":
 		if len(m.warnings) > 0 {
 			m.showWarnings = true
+			m.warningOffset = 0
 		}
 	case "esc":
 		if m.query != "" {
@@ -293,6 +324,12 @@ func (m Model) handleSearchKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "down":
 		m.moveVertical(1)
+		return m, nil
+	case "left":
+		m.moveCursor(-1)
+		return m, nil
+	case "right":
+		m.moveCursor(1)
 		return m, nil
 	case "pgup":
 		m.movePage(-1)

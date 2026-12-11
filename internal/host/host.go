@@ -1,7 +1,7 @@
 package host
 
 import (
-	"path"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -123,7 +123,7 @@ func (e Entry) Target() string {
 	if e.Port == 0 || e.Port == 22 {
 		return host
 	}
-	return host + ":" + strconv.Itoa(e.Port)
+	return net.JoinHostPort(host, strconv.Itoa(e.Port))
 }
 
 func isGitHost(e Entry, domains []string) bool {
@@ -160,8 +160,30 @@ func globMatch(pattern, value string) bool {
 	if value == "" {
 		return false
 	}
-	ok, err := path.Match(strings.ToLower(pattern), strings.ToLower(value))
-	return err == nil && ok
+	p := []rune(strings.ToLower(pattern))
+	t := []rune(strings.ToLower(value))
+	pi, ti := 0, 0
+	starIdx, matchIdx := -1, 0
+	for ti < len(t) {
+		if pi < len(p) && (p[pi] == '?' || p[pi] == t[ti]) {
+			pi++
+			ti++
+		} else if pi < len(p) && p[pi] == '*' {
+			starIdx = pi
+			matchIdx = ti
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			ti = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < len(p) && p[pi] == '*' {
+		pi++
+	}
+	return pi == len(p)
 }
 
 // Sort returns entries ordered by the configured mode. Unknown modes fall back

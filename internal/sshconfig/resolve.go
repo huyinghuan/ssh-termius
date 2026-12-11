@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"os/user"
-	"path"
 	"strconv"
 	"strings"
 )
@@ -89,12 +88,15 @@ func extractAliases(blocks []block) ([]candidate, []Warning) {
 	var warnings []Warning
 
 	for _, b := range blocks {
-		if b.isMatch {
+		if b.isMatch || b.implicit {
 			continue
 		}
 		for _, pattern := range b.patterns {
 			pattern = strings.TrimSpace(pattern)
 			if !isLiteralPattern(pattern) {
+				continue
+			}
+			if !b.matchesOuter(pattern) {
 				continue
 			}
 			if strings.HasPrefix(pattern, "-") || hasControlChar(pattern) {
@@ -131,7 +133,7 @@ func isLiteralPattern(pattern string) bool {
 	if pattern == "" || strings.HasPrefix(pattern, "!") {
 		return false
 	}
-	return !strings.ContainsAny(pattern, "*?[]")
+	return !strings.ContainsAny(pattern, "*?")
 }
 
 func hasControlChar(s string) bool {
@@ -143,9 +145,25 @@ func hasControlChar(s string) bool {
 	return false
 }
 
+func (b block) matchesOuter(alias string) bool {
+	for _, group := range b.outer {
+		if !matchesPatternList(group, alias) {
+			return false
+		}
+	}
+	return true
+}
+
 func (b block) matches(alias string) bool {
+	if !b.matchesOuter(alias) {
+		return false
+	}
+	return matchesPatternList(b.patterns, alias)
+}
+
+func matchesPatternList(patterns []string, alias string) bool {
 	matched := false
-	for _, pattern := range b.patterns {
+	for _, pattern := range patterns {
 		if strings.HasPrefix(pattern, "!") {
 			if patternMatch(pattern[1:], alias) {
 				return false
@@ -159,9 +177,33 @@ func (b block) matches(alias string) bool {
 	return matched
 }
 
-func patternMatch(pattern, alias string) bool {
-	ok, err := path.Match(strings.ToLower(pattern), strings.ToLower(alias))
-	return err == nil && ok
+// patternMatch implements OpenSSH wildcard matching where only '*' and '?' are
+// wildcards and matching is case-sensitive.
+func patternMatch(pattern, s string) bool {
+	p := []rune(pattern)
+	t := []rune(s)
+	pi, ti := 0, 0
+	starIdx, matchIdx := -1, 0
+	for ti < len(t) {
+		if pi < len(p) && (p[pi] == '?' || p[pi] == t[ti]) {
+			pi++
+			ti++
+		} else if pi < len(p) && p[pi] == '*' {
+			starIdx = pi
+			matchIdx = ti
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			ti = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < len(p) && p[pi] == '*' {
+		pi++
+	}
+	return pi == len(p)
 }
 
 func firstValue(blocks []block, alias, key string) (value, file string, line int, ok bool) {

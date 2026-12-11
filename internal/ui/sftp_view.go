@@ -42,11 +42,11 @@ func (m Model) sftpContextLine() string {
 func (m Model) sftpFooter() string {
 	s := m.sftp
 	if s == nil {
-		return "1 Hosts · q quit"
+		return "1/q Hosts"
 	}
 	switch {
 	case s.notice != "":
-		return "1 Hosts · q quit"
+		return "1/q Hosts"
 	case s.closeConfirm:
 		return "Close both sides?  y confirm · n cancel"
 	case s.showConflict:
@@ -119,7 +119,7 @@ func (m Model) renderSFTPView(width, height int) []string {
 		lines := make([]string, 0, height)
 		sep := statusStyle.Render("│")
 		for i := 0; i < height; i++ {
-			lines = append(lines, fit(left[i], leftW)+sep+fit(right[i], rightW))
+			lines = append(lines, pad(left[i], leftW)+sep+pad(right[i], rightW))
 		}
 		return lines
 	}
@@ -134,7 +134,6 @@ func (m Model) renderPane(id paneID, width, height int) []string {
 	if listHeight < 1 {
 		listHeight = 1
 	}
-	p.height = listHeight
 
 	header := " " + id.name() + ": "
 	right := ""
@@ -142,7 +141,6 @@ func (m Model) renderPane(id paneID, width, height int) []string {
 	case sideChoosing:
 		header += "choose host"
 		right = fmt.Sprintf("%d options ", len(m.sideChoices()))
-		side.fixChooseOffset(listHeight)
 	case sideConnecting:
 		header += "connecting to " + side.host.Alias
 	case sideAuthenticating:
@@ -155,7 +153,6 @@ func (m Model) renderPane(id paneID, width, height int) []string {
 		if p.selectedCount() > 0 {
 			right = fmt.Sprintf("%d items · %d selected ", len(p.visible), p.selectedCount())
 		}
-		p.fixOffset()
 	}
 	headerLine := padBetween(header, right, width)
 	headerStyle := paneHeaderStyle
@@ -169,23 +166,24 @@ func (m Model) renderPane(id paneID, width, height int) []string {
 	case sideChoosing:
 		lines = append(lines, m.renderChooserRows(id, width, listHeight)...)
 	case sideConnecting:
-		lines = append(lines, "  "+statusStyle.Render("connecting..."))
+		lines = append(lines, fit("  "+statusStyle.Render("connecting..."), width))
 	case sideAuthenticating:
-		lines = append(lines, "  "+warnStyle.Render("complete authentication in the terminal"))
+		lines = append(lines, fit("  "+warnStyle.Render("complete authentication in the terminal"), width))
 	case sideError:
-		lines = append(lines, "  "+errorStyle.Render(fit(side.err, width-4)))
-		lines = append(lines, "  "+statusStyle.Render("a auth · r retry · o choose host · esc reselect"))
+		lines = append(lines, fit("  "+errorStyle.Render(fit(side.err, max(1, width-4))), width))
+		lines = append(lines, fit("  "+statusStyle.Render("a auth · r retry · o choose host · esc reselect"), width))
 	case sideReady:
 		if p.loading {
-			lines = append(lines, "  "+statusStyle.Render("loading..."))
+			lines = append(lines, fit("  "+statusStyle.Render("loading..."), width))
 		} else if p.err != nil {
-			lines = append(lines, "  "+errorStyle.Render(fit(p.err.Error(), width-4)))
+			lines = append(lines, fit("  "+errorStyle.Render(fit(p.err.Error(), max(1, width-4))), width))
 		} else if len(p.visible) == 0 {
-			lines = append(lines, "  "+statusStyle.Render("empty directory"))
+			lines = append(lines, fit("  "+statusStyle.Render("empty directory"), width))
 		} else {
-			end := min(len(p.visible), p.offset+listHeight)
-			for i := p.offset; i < end; i++ {
-				lines = append(lines, renderFileRow(p.visible[i], p, i == p.cursor, width, s.showHidden))
+			offset := effectiveOffset(p.cursor, p.offset, len(p.visible), listHeight)
+			end := min(len(p.visible), offset+listHeight)
+			for i := offset; i < end; i++ {
+				lines = append(lines, renderFileRow(p.visible[i], p, i == p.cursor, width))
 			}
 		}
 	}
@@ -199,21 +197,39 @@ func (m Model) renderPane(id paneID, width, height int) []string {
 	return lines
 }
 
+func effectiveOffset(cursor, offset, total, height int) int {
+	if height < 1 {
+		height = 1
+	}
+	if total <= 0 {
+		return 0
+	}
+	cursor = clamp(cursor, 0, total-1)
+	if cursor < offset {
+		offset = cursor
+	}
+	if cursor >= offset+height {
+		offset = cursor - height + 1
+	}
+	maxOff := max(0, total-height)
+	return clamp(offset, 0, maxOff)
+}
+
 func (m Model) renderChooserRows(id paneID, width, height int) []string {
 	s := m.sftp
 	side := s.side(id)
 	choices := m.sideChoices()
 	if len(choices) == 0 {
-		return []string{"  " + statusStyle.Render("no hosts available")}
+		return []string{fit("  "+statusStyle.Render("no hosts available"), width)}
 	}
-	side.chooseCursor = clamp(side.chooseCursor, 0, len(choices)-1)
-	side.fixChooseOffset(height)
-	end := min(len(choices), side.chooseOffset+height)
-	lines := make([]string, 0, end-side.chooseOffset)
-	for i := side.chooseOffset; i < end; i++ {
+	cursor := clamp(side.chooseCursor, 0, len(choices)-1)
+	offset := effectiveOffset(cursor, side.chooseOffset, len(choices), height)
+	end := min(len(choices), offset+height)
+	lines := make([]string, 0, end-offset)
+	for i := offset; i < end; i++ {
 		choice := choices[i]
 		marker := "  "
-		if i == side.chooseCursor {
+		if i == cursor {
 			marker = "▸ "
 		}
 		label := choice.Label
@@ -224,7 +240,7 @@ func (m Model) renderChooserRows(id paneID, width, height int) []string {
 		labelW := clamp(width/3, 10, 22)
 		row := marker + pad(label, labelW) + " " + pad(meta, max(1, width-3-labelW))
 		style := rowStyle
-		if i == side.chooseCursor {
+		if i == cursor {
 			style = paneSelectedStyle
 		}
 		lines = append(lines, style.Width(width).Render(fit(row, width)))
@@ -232,13 +248,16 @@ func (m Model) renderChooserRows(id paneID, width, height int) []string {
 	return lines
 }
 
-func renderFileRow(info vfs.FileInfo, p *paneState, cursor bool, width int, showHidden bool) string {
+func renderFileRow(info vfs.FileInfo, p *paneState, cursor bool, width int) string {
+	marked := p.selected[info.Path]
 	marker := "  "
-	if p.selected[info.Path] {
-		marker = "✓ "
-	}
-	if cursor {
+	switch {
+	case cursor && marked:
+		marker = "▸✓"
+	case cursor:
 		marker = "▸ "
+	case marked:
+		marker = "✓ "
 	}
 	name := safeName(info.Name)
 	if info.IsDir {
@@ -248,8 +267,8 @@ func renderFileRow(info vfs.FileInfo, p *paneState, cursor bool, width int, show
 	}
 
 	if width < 42 {
-		row := marker + pad(name, width-2)
-		return paneRowStyle(p, info, cursor).Width(width).Render(fit(row, width))
+		row := marker + pad(name, max(1, width-2))
+		return paneRowStyle(marked, cursor).Width(width).Render(fit(row, width))
 	}
 
 	sizeW := 8
@@ -265,14 +284,20 @@ func renderFileRow(info vfs.FileInfo, p *paneState, cursor bool, width int, show
 	row := marker + pad(name, nameW) + " " +
 		padRight(size, sizeW) + " " +
 		padRight(info.ModTime.Format("01-02 15:04"), timeW)
-	return paneRowStyle(p, info, cursor).Width(width).Render(fit(row, width))
+	return paneRowStyle(marked, cursor).Width(width).Render(fit(row, width))
 }
 
-func paneRowStyle(p *paneState, info vfs.FileInfo, cursor bool) lipgloss.Style {
-	if cursor || p.selected[info.Path] {
+func paneRowStyle(marked, cursor bool) lipgloss.Style {
+	switch {
+	case cursor && marked:
+		return paneCursorMarkedStyle
+	case cursor:
 		return paneSelectedStyle
+	case marked:
+		return paneMarkedStyle
+	default:
+		return rowStyle
 	}
-	return rowStyle
 }
 
 func (m Model) renderConflictDialog(width, height int) []string {
@@ -358,14 +383,17 @@ func (m Model) renderTransfersView(width, height int) []string {
 	}
 	lines := make([]string, 0, height)
 	active := s.activeTransfers()
-	lines = append(lines, "  "+promptStyle.Render("Transfers")+
-		statusStyle.Render(fmt.Sprintf("  %d job(s) · %d active", len(s.jobs), active)))
-	lines = append(lines, "  "+statusStyle.Render("DIR  STATE     PROGRESS                         FILES        SPEED"))
-	for i, job := range s.jobs {
-		if len(lines) >= height {
-			break
-		}
-		lines = append(lines, renderJobRow(job, i == s.transferCursor, width))
+	rows := max(1, height-2)
+	offset := effectiveOffset(s.transferCursor, s.transferOffset, len(s.jobs), rows)
+	end := min(len(s.jobs), offset+rows)
+	summary := fmt.Sprintf("  %d job(s) · %d active", len(s.jobs), active)
+	if len(s.jobs) > rows {
+		summary += fmt.Sprintf(" (%d-%d)", offset+1, end)
+	}
+	lines = append(lines, fit("  "+promptStyle.Render("Transfers")+statusStyle.Render(summary), width))
+	lines = append(lines, fit("  "+statusStyle.Render("DIR  STATE     PROGRESS                         FILES        SPEED"), width))
+	for i := offset; i < end; i++ {
+		lines = append(lines, renderJobRow(s.jobs[i], i == s.transferCursor, width))
 	}
 	for len(lines) < height {
 		lines = append(lines, "")
@@ -439,7 +467,7 @@ func padLines(lines []string, height int) []string {
 func padBetween(left, right string, width int) string {
 	gap := width - lipgloss.Width(left) - lipgloss.Width(right)
 	if gap < 0 {
-		return fit(left, width)
+		return pad(left, width)
 	}
 	return left + strings.Repeat(" ", gap) + right
 }

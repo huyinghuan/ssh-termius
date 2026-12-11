@@ -2,6 +2,7 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
@@ -12,19 +13,19 @@ const platforms = {
   'linux-x64': 'sshtui-linux-amd64',
 };
 
-const key = `${process.platform}-${process.arch}`;
-const executable = platforms[key];
-if (!executable) {
-  console.error(
-    `sshtui does not support ${process.platform}/${process.arch}. ` +
-      'Supported platforms: macOS and Linux on arm64 or x64.'
-  );
-  process.exit(1);
+let binary = process.env.SSHTUI_BINARY;
+if (!binary) {
+  const key = `${process.platform}-${process.arch}`;
+  const executable = platforms[key];
+  if (!executable) {
+    console.error(
+      `sshtui does not support ${process.platform}/${process.arch}. ` +
+        'Supported platforms: macOS and Linux on arm64 or x64.'
+    );
+    process.exit(1);
+  }
+  binary = path.join(__dirname, '..', 'dist', executable);
 }
-
-const binary =
-  process.env.SSHTUI_BINARY ||
-  path.join(__dirname, '..', 'dist', executable);
 
 if (!fs.existsSync(binary)) {
   console.error(
@@ -35,10 +36,15 @@ if (!fs.existsSync(binary)) {
 }
 
 try {
-  fs.chmodSync(binary, 0o755);
+  fs.accessSync(binary, fs.constants.X_OK);
 } catch {
-  // The npm tarball normally preserves the executable bit. If it does not,
-  // spawn will report the real permission error below.
+  try {
+    fs.chmodSync(binary, 0o755);
+  } catch {
+    // The npm tarball normally preserves the executable bit. If it does not
+    // and chmod fails (e.g. read-only global install), spawn will report the
+    // real permission error below.
+  }
 }
 
 const child = spawn(binary, process.argv.slice(2), {
@@ -64,18 +70,8 @@ child.on('error', (err) => {
 
 child.on('exit', (code, signal) => {
   if (signal) {
-    process.exit(128 + (signalNumber(signal) || 0));
+    const num = (os.constants.signals && os.constants.signals[signal]) || 0;
+    process.exit(128 + num);
   }
   process.exit(code === null ? 1 : code);
 });
-
-function signalNumber(signal) {
-  const numbers = {
-    SIGHUP: 1,
-    SIGINT: 2,
-    SIGQUIT: 3,
-    SIGKILL: 9,
-    SIGTERM: 15,
-  };
-  return numbers[signal] || 0;
-}

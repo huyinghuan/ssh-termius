@@ -7,6 +7,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"sshtui/internal/sftpsession"
 	"sshtui/internal/transfer"
 	"sshtui/internal/vfs"
 )
@@ -16,22 +17,34 @@ func (m Model) handleSFTPMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case sideReadyMsg:
 		s := m.ensureSFTPState()
 		side := s.side(msg.side)
-		if msg.err != nil {
+		// Drop stale connection completions and close any orphaned session.
+		if msg.gen != side.connectGen || side.status != sideConnecting {
 			if msg.session != nil {
-				_ = msg.session.Close()
+				sess := msg.session
+				return m, func() tea.Msg { _ = sess.Close(); return nil }
+			}
+			return m, nil
+		}
+		if msg.err != nil {
+			var cleanup tea.Cmd
+			if msg.session != nil {
+				sess := msg.session
+				cleanup = func() tea.Msg { _ = sess.Close(); return nil }
 			}
 			side.status = sideError
 			side.err = msg.err.Error()
 			m.toast = msg.side.name() + " SFTP failed: " + msg.err.Error()
-			return m, nil
+			return m, cleanup
 		}
 		if msg.session == nil {
 			side.status = sideError
 			side.err = "empty SFTP session"
 			return m, nil
 		}
+		var cleanup tea.Cmd
 		if side.session != nil {
-			_ = side.session.Close()
+			old := side.session
+			cleanup = func() tea.Msg { _ = old.Close(); return nil }
 		}
 		side.status = sideReady
 		side.host = msg.host
@@ -40,27 +53,25 @@ func (m Model) handleSFTPMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 		side.pane = newPane(vfs.NewRemote(msg.session.Client), msg.remoteHome)
 		side.pane.height = m.sftpPaneBodyHeight(m.height)
 		m.toast = "connected " + msg.side.name() + ": " + msg.host.Alias
-		return m, m.beginPaneLoad(msg.side, msg.remoteHome)
+		return m, batchNonNil(cleanup, m.beginPaneLoad(msg.side, msg.remoteHome, false))
 
 	case sideAuthDoneMsg:
 		s := m.ensureSFTPState()
 		side := s.side(msg.side)
-		if m.master == nil || !m.master.Check(msg.host.Alias) {
-			side.status = sideError
-			side.err = "ssh authentication failed"
-			if msg.err != nil {
-				side.err += ": " + msg.err.Error()
-			}
-			m.toast = side.err
+		if msg.gen != side.connectGen || side.status != sideAuthenticating {
 			return m, tea.ClearScreen
 		}
+		// Check master liveness asynchronously instead of blocking Update().
 		side.status = sideConnecting
 		side.err = ""
-		return m, tea.Sequence(tea.ClearScreen, m.openAfterAuthSideCmd(msg.side, msg.host))
+		return m, tea.Sequence(tea.ClearScreen, m.openAfterAuthSideCmd(msg.side, msg.gen, msg.host, msg.err))
 
 	case sideFailMsg:
 		s := m.ensureSFTPState()
 		side := s.side(msg.side)
+		if msg.gen != side.connectGen || (side.status != sideConnecting && side.status != sideAuthenticating) {
+			return m, nil
+		}
 		side.status = sideError
 		side.err = msg.err.Error()
 		m.toast = msg.side.name() + " SFTP failed: " + msg.err.Error()
@@ -87,13 +98,16 @@ func (m Model) handleSFTPMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		p.err = nil
 		p.all = msg.entries
-		p.rebuild(s.showHidden)
+		p.rebuildKeep(s.showHidden, msg.keepPath)
 		p.fixOffset()
 		return m, nil
 
 	case pathResolvedMsg:
 		s := m.sftp
 		if s == nil || s.side(msg.pane).status != sideReady {
+			return m, nil
+		}
+		if msg.gen != s.pane(msg.pane).gen {
 			return m, nil
 		}
 		if msg.err != nil {
@@ -112,15 +126,21 @@ func (m Model) handleSFTPMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.reload {
 			s := m.sftp
-			if s != nil && s.activeSide().status == sideReady {
-				return m, m.beginPaneLoad(s.activePane, s.active().path)
+			if s != nil {
+				target := s.activePane
+				if msg.hasPane {
+					target = msg.pane
+				}
+				if s.side(target).status == sideReady {
+					return m, m.beginPaneLoad(target, s.pane(target).path, true)
+				}
 			}
 		}
 		return m, nil
 
 	case transferPlanMsg:
 		s := m.sftp
-		if s == nil {
+		if s == nil || msg.gen != s.scanGen || !s.scanning {
 			return m, nil
 		}
 		s.scanning = false
@@ -147,32 +167,56 @@ func (m Model) handleSFTPMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if s == nil {
 			return m, nil
 		}
-		previous := s.lastActive
+		previousActive := s.lastActive
+		previousCompleted := s.lastCompleted
 		s.updateJobs()
+		s.fixTransferOffset(m.transfersBodyHeight())
 		active := s.activeTransfers()
+		completed := 0
+		if s.transfers != nil {
+			completed = s.transfers.CompletedCount()
+		}
 		s.lastActive = active
-		if previous > 0 && active == 0 {
-			s.tickRunning = false
-			m.toast = "transfer finished"
-			var cmds []tea.Cmd
+		s.lastCompleted = completed
+
+		var cmds []tea.Cmd
+		if completed > previousCompleted || (previousActive > 0 && active == 0) {
+			if active == 0 {
+				m.toast = transferFinishedToast(s.jobs)
+			}
 			if s.left.status == sideReady {
-				cmds = append(cmds, m.beginPaneLoad(paneLeft, s.left.pane.path))
+				cmds = append(cmds, m.beginPaneLoad(paneLeft, s.left.pane.path, true))
 			}
 			if s.right.status == sideReady {
-				cmds = append(cmds, m.beginPaneLoad(paneRight, s.right.pane.path))
+				cmds = append(cmds, m.beginPaneLoad(paneRight, s.right.pane.path, true))
 			}
-			return m, tea.Batch(cmds...)
 		}
 		if active > 0 {
-			return m, transferTickCmd()
+			cmds = append(cmds, transferTickCmd())
+		} else {
+			s.tickRunning = false
 		}
-		s.tickRunning = false
-		return m, nil
+		return m, batchNonNil(cmds...)
 	}
 	return m, nil
 }
 
-func (m *Model) navigatePane(id paneID, path string) tea.Cmd {
+func transferFinishedToast(jobs []transfer.JobInfo) string {
+	if len(jobs) == 0 {
+		return "transfer finished"
+	}
+	last := jobs[len(jobs)-1]
+	switch last.State {
+	case transfer.JobFailed:
+		return "transfer failed"
+	case transfer.JobCanceled:
+		return "transfer canceled"
+	default:
+		return "transfer finished"
+	}
+}
+
+func (m *Model) navigatePane(id paneID, dir string) tea.Cmd {
 	s := m.sftp
 	if s == nil {
 		return nil
@@ -182,7 +226,7 @@ func (m *Model) navigatePane(id paneID, path string) tea.Cmd {
 	p.selected = make(map[string]bool)
 	p.cursor = 0
 	p.offset = 0
-	return m.beginPaneLoad(id, path)
+	return m.beginPaneLoad(id, dir, false)
 }
 
 func (m Model) handleSFTPKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -193,6 +237,21 @@ func (m Model) handleSFTPKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 	key := msg.String()
 	m.toast = ""
+
+	if s.notice != "" || !m.cfg.SFTP.Enabled {
+		switch key {
+		case "1", "q":
+			m.switchTab(tabHosts)
+		case "3", "t":
+			return m, m.activateTab(tabTransfers)
+		case "w":
+			if len(m.warnings) > 0 {
+				m.showWarnings = true
+				m.warningOffset = 0
+			}
+		}
+		return m, nil
+	}
 
 	if s.closeConfirm {
 		switch key {
@@ -229,9 +288,9 @@ func (m Model) handleSFTPKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case "esc":
 			s.pathInput = false
 		case "enter":
-			path := s.pathBuffer
+			targetPath := s.pathBuffer
 			s.pathInput = false
-			return m, m.beginResolvePath(s.pathPane, path)
+			return m, m.beginResolvePath(s.pathPane, targetPath)
 		case "backspace", "ctrl+h":
 			s.pathBuffer = dropLastRune(s.pathBuffer)
 		case "ctrl+u":
@@ -309,19 +368,9 @@ func (m Model) handleSFTPKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.toast = "wait for the current transfer work before disconnecting this side"
 			return m, nil
 		}
-		m.closeSide(s.activePane, true)
-		side = s.activeSide()
-		side.status = sideChoosing
-		side.chooseCursor = 0
-		return m, nil
+		return m, m.closeSide(s.activePane)
 	case "3", "t":
-		m.switchTab(tabTransfers)
-		s.updateJobs()
-		if s.transfers != nil && s.transfers.ActiveCount() > 0 && !s.tickRunning {
-			s.tickRunning = true
-			return m, transferTickCmd()
-		}
-		return m, nil
+		return m, m.activateTab(tabTransfers)
 	case "ctrl+w":
 		return m, m.closeSFTPSession(false)
 	case "left":
@@ -336,6 +385,7 @@ func (m Model) handleSFTPKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "w":
 		if len(m.warnings) > 0 {
 			m.showWarnings = true
+			m.warningOffset = 0
 		}
 		return m, nil
 	}
@@ -344,6 +394,7 @@ func (m Model) handleSFTPKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	choices := m.sideChoices()
 
 	if side.status == sideChoosing {
+		pageStep := max(1, m.sftpPaneBodyHeight(m.height))
 		switch key {
 		case "up", "k":
 			side.chooseCursor--
@@ -354,9 +405,9 @@ func (m Model) handleSFTPKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case "end", "G":
 			side.chooseCursor = len(choices) - 1
 		case "pgup":
-			side.chooseCursor -= 8
+			side.chooseCursor -= pageStep
 		case "pgdown":
-			side.chooseCursor += 8
+			side.chooseCursor += pageStep
 		case "enter":
 			if len(choices) > 0 {
 				idx := clamp(side.chooseCursor, 0, len(choices)-1)
@@ -369,7 +420,7 @@ func (m Model) handleSFTPKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if side.chooseCursor >= len(choices) {
 			side.chooseCursor = max(0, len(choices)-1)
 		}
-		side.fixChooseOffset(m.sftpPaneBodyHeight(m.height))
+		side.fixChooseOffset(pageStep)
 		return m, nil
 	}
 
@@ -387,23 +438,23 @@ func (m Model) handleSFTPKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 						return m, nil
 					}
 				}
+				side.connectGen++
 				side.status = sideAuthenticating
 				side.err = ""
-				return m, m.interactiveAuthCmd(s.activePane, side.host)
+				return m, m.interactiveAuthCmd(s.activePane, side.connectGen, side.host)
 			}
 		case "r":
 			if side.host.Alias != "" {
+				side.connectGen++
 				side.status = sideConnecting
 				side.err = ""
-				return m, m.openSideCmd(s.activePane, side.host)
+				return m, m.openSideCmd(s.activePane, side.connectGen, side.host)
 			}
 			side.status = sideChoosing
 			side.chooseCursor = 0
+			side.chooseOffset = 0
 		case "o":
-			m.closeSide(s.activePane, true)
-			side = s.activeSide()
-			side.status = sideChoosing
-			side.chooseCursor = 0
+			return m, m.closeSide(s.activePane)
 		}
 		return m, nil
 	}
@@ -413,6 +464,9 @@ func (m Model) handleSFTPKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	p := s.active()
+	if p.height <= 0 {
+		p.height = m.sftpPaneBodyHeight(m.height)
+	}
 	switch key {
 	case "up", "k":
 		p.move(-1)
@@ -443,6 +497,8 @@ func (m Model) handleSFTPKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "c":
 		if s.left.status != sideReady || s.right.status != sideReady {
 			m.toast = "choose and connect both sides first"
+		} else if s.scanning {
+			m.toast = "already scanning selection..."
 		} else {
 			s.scanning = true
 			m.toast = "scanning selection..."
@@ -459,20 +515,17 @@ func (m Model) handleSFTPKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		s.right.pane.rebuild(s.showHidden)
 	case "r":
 		if p.fs != nil {
-			return m, m.beginPaneLoad(s.activePane, p.path)
+			return m, m.beginPaneLoad(s.activePane, p.path, true)
 		}
 	case "ctrl+l":
 		s.pathInput = true
 		s.pathBuffer = ""
 		s.pathPane = s.activePane
 	case "o":
-		if s.activeTransfers() > 0 {
+		if s.scanning || s.activeTransfers() > 0 {
 			m.toast = "wait for active transfers before changing this side"
 		} else {
-			m.closeSide(s.activePane, true)
-			side = s.activeSide()
-			side.status = sideChoosing
-			side.chooseCursor = 0
+			return m, m.closeSide(s.activePane)
 		}
 	}
 	return m, nil
@@ -481,35 +534,60 @@ func (m Model) handleSFTPKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 func (m Model) handleTransfersKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 	s := m.sftp
+	bodyH := m.transfersBodyHeight()
 	switch key {
 	case "1", "q", "esc":
 		m.switchTab(tabHosts)
 	case "2":
-		m.switchTab(tabSFTP)
-		m.initSFTPState()
+		return m, m.activateTab(tabSFTP)
 	case "3":
 		// Already here.
 	case "w":
 		if len(m.warnings) > 0 {
 			m.showWarnings = true
+			m.warningOffset = 0
 		}
 	case "up", "k":
 		if s != nil && s.transferCursor > 0 {
 			s.transferCursor--
+			s.fixTransferOffset(bodyH)
 		}
 	case "down", "j":
 		if s != nil && s.transferCursor < len(s.jobs)-1 {
 			s.transferCursor++
+			s.fixTransferOffset(bodyH)
+		}
+	case "pgup":
+		if s != nil {
+			s.transferCursor = max(0, s.transferCursor-bodyH)
+			s.fixTransferOffset(bodyH)
+		}
+	case "pgdown":
+		if s != nil && len(s.jobs) > 0 {
+			s.transferCursor = min(len(s.jobs)-1, s.transferCursor+bodyH)
+			s.fixTransferOffset(bodyH)
+		}
+	case "home", "g":
+		if s != nil {
+			s.transferCursor = 0
+			s.fixTransferOffset(bodyH)
+		}
+	case "end", "G":
+		if s != nil && len(s.jobs) > 0 {
+			s.transferCursor = len(s.jobs) - 1
+			s.fixTransferOffset(bodyH)
 		}
 	case "c":
 		if s != nil && s.transfers != nil && s.transferCursor >= 0 && s.transferCursor < len(s.jobs) {
 			s.transfers.Cancel(s.jobs[s.transferCursor].ID)
 			s.updateJobs()
+			s.fixTransferOffset(bodyH)
 		}
 	case "C":
 		if s != nil && s.transfers != nil {
 			s.transfers.CancelAll()
 			s.updateJobs()
+			s.fixTransferOffset(bodyH)
 		}
 	}
 	return m, nil
@@ -537,8 +615,10 @@ func (m Model) handleSFTPPaste(content string) (tea.Model, tea.Cmd) {
 
 func (m *Model) Close() {
 	if m.sftp != nil {
+		// Cancel transfers first, then tear down underlying SFTP sessions so
+		// any blocked network reads/writes unwind immediately before wg.Wait().
 		if m.sftp.transfers != nil {
-			m.sftp.transfers.Close()
+			m.sftp.transfers.CancelAll()
 		}
 		var wg sync.WaitGroup
 		for _, side := range []*sftpSide{&m.sftp.left, &m.sftp.right} {
@@ -547,12 +627,16 @@ func (m *Model) Close() {
 			}
 			wg.Add(1)
 			session := side.session
-			go func() {
+			side.session = nil
+			go func(se *sftpsession.Session) {
 				defer wg.Done()
-				_ = session.Close()
-			}()
+				_ = se.Close()
+			}(session)
 		}
 		wg.Wait()
+		if m.sftp.transfers != nil {
+			m.sftp.transfers.Close()
+		}
 	}
 	if m.master != nil {
 		m.master.CloseAll()
@@ -590,6 +674,14 @@ func (m Model) sftpPaneBodyHeight(height int) int {
 	return h - 2 // pane header + separator
 }
 
+func (m Model) transfersBodyHeight() int {
+	h := max(8, m.height) - 7 // 3 top lines + 2 transfer header lines + 2 footer lines
+	if h < 1 {
+		return 1
+	}
+	return h
+}
+
 func (m Model) sftpPaneRects() (leftRect, rightRect rect, listTop int, listHeight int) {
 	width := max(20, m.width)
 	height := max(8, m.height)
@@ -597,9 +689,9 @@ func (m Model) sftpPaneRects() (leftRect, rightRect rect, listTop int, listHeigh
 	listTop = 5
 	listHeight = bodyHeight
 	if m.sftpDual(width) {
-		half := width / 2
-		leftRect = rect{x0: 0, x1: half - 1}
-		rightRect = rect{x0: half + 1, x1: width - 1}
+		leftW := (width - 1) / 2
+		leftRect = rect{x0: 0, x1: leftW - 1}
+		rightRect = rect{x0: leftW + 1, x1: width - 1}
 	} else {
 		leftRect = rect{x0: 0, x1: width - 1}
 		rightRect = leftRect
@@ -613,28 +705,31 @@ type rect struct {
 
 func (m Model) handleSFTPMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	s := m.sftp
-	if s == nil || s.showConflict || s.pathInput || s.mkdirInput || s.closeConfirm || s.filterFocused {
+	if s == nil || s.notice != "" || !m.cfg.SFTP.Enabled || s.hasModal() {
 		return m, nil
 	}
 	mouse := msg.Mouse()
 	if mouse.Button != tea.MouseLeft {
 		return m, nil
 	}
-	leftRect, _, listTop, listHeight := m.sftpPaneRects()
+	leftRect, rightRect, listTop, listHeight := m.sftpPaneRects()
 	dual := m.sftpDual(max(20, m.width))
 	pane := s.activePane
 	if dual {
 		if mouse.X <= leftRect.x1 {
 			pane = paneLeft
-		} else {
+		} else if mouse.X >= rightRect.x0 {
 			pane = paneRight
+		} else {
+			// Clicked directly on the vertical divider.
+			return m, nil
 		}
+	}
+	if mouse.Y < 3 || mouse.Y >= listTop+listHeight {
+		return m, nil
 	}
 	if mouse.Y < listTop {
 		s.activePane = pane
-		return m, nil
-	}
-	if mouse.Y >= listTop+listHeight {
 		return m, nil
 	}
 	s.activePane = pane
@@ -648,6 +743,7 @@ func (m Model) handleSFTPMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 			return m, nil
 		}
 		side.chooseCursor = index
+		side.fixChooseOffset(listHeight)
 		name := "sftp-choice:" + strconv.Itoa(int(pane)) + ":" + choices[index].Label
 		now := time.Now()
 		double := !m.lastClick.IsZero() && now.Sub(m.lastClick) < 400*time.Millisecond && m.lastClickName == name
@@ -688,20 +784,33 @@ func (m Model) handleSFTPMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) 
 }
 
 func (m Model) handleSFTPMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
-	if m.activeTab == tabTransfers {
-		return m, nil
-	}
 	s := m.sftp
 	if s == nil {
 		return m, nil
 	}
 	mouse := msg.Mouse()
+	if m.activeTab == tabTransfers {
+		if len(s.jobs) == 0 {
+			return m, nil
+		}
+		switch mouse.Button {
+		case tea.MouseWheelUp:
+			s.transferCursor = max(0, s.transferCursor-3)
+		case tea.MouseWheelDown:
+			s.transferCursor = min(len(s.jobs)-1, s.transferCursor+3)
+		}
+		s.fixTransferOffset(m.transfersBodyHeight())
+		return m, nil
+	}
+	if s.notice != "" || !m.cfg.SFTP.Enabled || s.hasModal() {
+		return m, nil
+	}
 	pane := s.activePane
 	if m.sftpDual(max(20, m.width)) {
-		leftRect, _, _, _ := m.sftpPaneRects()
+		leftRect, rightRect, _, _ := m.sftpPaneRects()
 		if mouse.X <= leftRect.x1 {
 			pane = paneLeft
-		} else {
+		} else if mouse.X >= rightRect.x0 {
 			pane = paneRight
 		}
 		s.activePane = pane
@@ -734,17 +843,19 @@ func (m Model) handleSFTPMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) 
 
 func (m Model) handleTransfersMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	s := m.sftp
-	if s == nil || s.transfers == nil {
+	if s == nil || len(s.jobs) == 0 {
 		return m, nil
 	}
 	mouse := msg.Mouse()
-	if mouse.Button != tea.MouseLeft || mouse.Y < 5 {
+	bodyH := m.transfersBodyHeight()
+	if mouse.Button != tea.MouseLeft || mouse.Y < 5 || mouse.Y >= 5+bodyH {
 		return m, nil
 	}
-	index := int(mouse.Y) - 5
+	index := s.transferOffset + int(mouse.Y) - 5
 	if index < 0 || index >= len(s.jobs) {
 		return m, nil
 	}
 	s.transferCursor = index
+	s.fixTransferOffset(bodyH)
 	return m, nil
 }

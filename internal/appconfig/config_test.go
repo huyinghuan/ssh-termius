@@ -101,3 +101,61 @@ func TestExpandHome(t *testing.T) {
 		}
 	}
 }
+
+func TestValidationAndUnknownFields(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	badUnknown := filepath.Join(home, "unknown.toml")
+	if err := os.WriteFile(badUnknown, []byte("bogus_key = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(badUnknown, ""); err == nil {
+		t.Error("expected error for unknown TOML field")
+	}
+
+	badConflict := filepath.Join(home, "conflict.toml")
+	if err := os.WriteFile(badConflict, []byte("[sftp]\nconflict = \"overwite\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(badConflict, ""); err == nil {
+		t.Error("expected error for invalid sftp.conflict")
+	}
+
+	badPersist := filepath.Join(home, "persist.toml")
+	if err := os.WriteFile(badPersist, []byte("[sftp]\ncontrol_persist = \"no\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(badPersist, ""); err == nil {
+		t.Error("expected error for invalid sftp.control_persist")
+	}
+
+	goodPersist := filepath.Join(home, "good.toml")
+	content := "ssh_config = \"" + filepath.Join(home, ".ssh") + "//config\"\n[sftp]\ncontrol_persist = \"1h30m\"\nconflict = \"rename\"\n"
+	if err := os.WriteFile(goodPersist, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(goodPersist, "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.SSHConfigExplicit {
+		t.Error("cleaned default ssh_config path should not be marked explicit")
+	}
+	if cfg.SFTP.ControlPersist != "1h30m" || cfg.SFTP.Conflict != "rename" {
+		t.Fatalf("unexpected sftp config: %#v", cfg.SFTP)
+	}
+}
+
+func TestValidControlPersist(t *testing.T) {
+	for _, valid := range []string{"yes", "YES", "10m", "600", "1h30m", "2d", "1w", "45s"} {
+		if !ValidControlPersist(valid) {
+			t.Errorf("ValidControlPersist(%q) = false, want true", valid)
+		}
+	}
+	for _, invalid := range []string{"", "no", "0", "0m", "-5m", "10x", "10m -o Foo=bar", "abc"} {
+		if ValidControlPersist(invalid) {
+			t.Errorf("ValidControlPersist(%q) = true, want false", invalid)
+		}
+	}
+}

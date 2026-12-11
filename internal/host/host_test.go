@@ -110,4 +110,13 @@ func TestTargetAndSort(t *testing.T) {
 	if got := Sort([]Entry{{Alias: "z"}, {Alias: "A"}}, "config"); got[0].Alias != "z" {
 		t.Errorf("config sort changed order: %#v", got)
 	}
+
+	ipv6 := Entry{Alias: "v6", HostName: "2001:db8::1", Port: 2222}
+	if got := ipv6.Target(); got != "[2001:db8::1]:2222" {
+		t.Errorf("ipv6 target = %q, want [2001:db8::1]:2222", got)
+	}
+	ipv6Default := Entry{Alias: "v6", HostName: "2001:db8::1", Port: 22}
+	if got := ipv6Default.Target(); got != "2001:db8::1" {
+		t.Errorf("ipv6 default port target = %q, want 2001:db8::1", got)
+	}
 }

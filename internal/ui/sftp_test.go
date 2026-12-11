@@ -2,12 +2,14 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"sshtui/internal/appconfig"
 	"sshtui/internal/host"
@@ -273,5 +275,166 @@ func TestSFTPCtrlHParentDirectory(t *testing.T) {
 	want := filepath.Dir(root)
 	if m.sftp.left.pane.path != want {
 		t.Fatalf("path = %q, want parent %q", m.sftp.left.pane.path, want)
+	}
+}
+
+func TestSFTPConfigShowHiddenAndDisabledCannotBeBypassed(t *testing.T) {
+	cfg := appconfig.Defaults(t.TempDir())
+	cfg.SFTP.ShowHidden = true
+	cfg.SFTP.Enabled = false
+	m := New(cfg, sshconfigLoaderForTest(), nil, false)
+	m.loading = false
+	m.all = []host.Entry{{Alias: "prod", HostName: "10.0.0.1", User: "root", Port: 22}}
+	m.setEntries(m.all, "")
+
+	// Opening SFTP sets notice and inherits ShowHidden from config.
+	m = press(m, tea.Key{Code: '2', Text: "2"})
+	if m.sftp == nil || !m.sftp.showHidden {
+		t.Fatalf("sftp.showHidden = %v, want true from config", m.sftp)
+	}
+	if m.sftp.notice == "" {
+		t.Fatal("expected disabled notice")
+	}
+	// Pressing Enter on disabled SFTP must NOT select/connect a side.
+	m = press(m, tea.Key{Code: tea.KeyEnter})
+	if m.sftp.left.status != sideChoosing {
+		t.Fatalf("disabled SFTP allowed side selection: status=%v", m.sftp.left.status)
+	}
+	// Switching from Transfers via '2' must also enforce Enabled=false.
+	m = press(m, tea.Key{Code: '3', Text: "3"})
+	m = press(m, tea.Key{Code: '2', Text: "2"})
+	if m.sftp.notice == "" || m.sftp.initialized {
+		t.Fatalf("Transfers -> 2 bypassed sftp.enabled=false: %#v", m.sftp)
+	}
+}
+
+func TestSFTPDualPaneDividerAlignmentAndSelectionFeedback(t *testing.T) {
+	m := testSFTPModel(t)
+	m.width = 100
+	m.height = 24
+	// Left pane empty directory, right pane has an entry.
+	m.sftp.left.pane.all = nil
+	m.sftp.left.pane.rebuild(false)
+
+	out := m.render()
+	// Every body line in dual-pane SFTP must align the vertical divider at leftW.
+	lines := strings.Split(out, "\n")
+	leftW := (m.width - 1) / 2
+	for y := 3; y < len(lines)-2; y++ {
+		idx := strings.Index(lines[y], "│")
+		if idx < 0 {
+			t.Fatalf("line %d missing divider: %q", y, lines[y])
+		}
+		prefixW := lipgloss.Width(lines[y][:idx])
+		if prefixW != leftW {
+			t.Errorf("line %d divider column = %d, want %d: %q", y, prefixW, leftW, lines[y])
+		}
+	}
+
+	// Cursor + selected must show distinct marker "▸✓" and Ctrl+A toggles off.
+	m.sftp.activePane = paneRight
+	m = press(m, tea.Key{Code: ' ', Text: " "})
+	out = m.render()
+	if !strings.Contains(out, "▸✓") {
+		t.Errorf("selected cursor row missing ▸✓ marker:\n%s", out)
+	}
+	m = press(m, tea.Key{Code: 'a', Mod: tea.ModCtrl})
+	if m.sftp.right.pane.selectedCount() != 0 {
+		t.Errorf("Ctrl+A when all selected should deselect all, got %d", m.sftp.right.pane.selectedCount())
+	}
+}
+
+func TestSFTPStaleMessagesDroppedAndModalBlocksTab(t *testing.T) {
+	m := testSFTPModel(t)
+	m.sftp.left.status = sideConnecting
+	m.sftp.left.connectGen = 5
+	// Stale failure from generation 4 must be ignored.
+	updated, _ := m.Update(sideFailMsg{side: paneLeft, gen: 4, err: fmt.Errorf("old failure")})
+	m = updated.(Model)
+	if m.sftp.left.status != sideConnecting {
+		t.Fatalf("stale sideFailMsg altered status to %v", m.sftp.left.status)
+	}
+
+	// Stale transferPlanMsg after session reset must be ignored.
+	m.sftp.scanning = true
+	m.sftp.scanGen = 3
+	updated, _ = m.Update(transferPlanMsg{gen: 2, plan: &transfer.Plan{}})
+	m = updated.(Model)
+	if !m.sftp.scanning || m.sftp.pendingPlan != nil {
+		t.Fatalf("stale transferPlanMsg was applied")
+	}
+
+	// Tab must not leave SFTP when pathInput modal is open.
+	m.sftp.left.status = sideReady
+	m.sftp.pathInput = true
+	m = press(m, tea.Key{Code: tea.KeyTab})
+	if m.activeTab != tabSFTP || !m.sftp.pathInput {
+		t.Fatalf("Tab escaped pathInput modal: tab=%v pathInput=%v", m.activeTab, m.sftp.pathInput)
+	}
+}
+
+func TestSFTPResolvePathAndMkdirPaneTarget(t *testing.T) {
+	m := testSFTPModel(t)
+	root := m.sftp.left.pane.path
+	subDir := filepath.Join(root, "nested")
+	if err := os.Mkdir(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Relative path resolves relative to the active pane directory, not process cwd.
+	cmd := m.beginResolvePath(paneLeft, "nested")
+	msg := cmd().(pathResolvedMsg)
+	if msg.err != nil || msg.path != subDir {
+		t.Fatalf("relative path resolve = (%q, %v), want %q", msg.path, msg.err, subDir)
+	}
+
+	// Resolving a regular file path must fail rather than corrupting the directory pane.
+	cmd = m.beginResolvePath(paneLeft, "local.prod-at")
+	msg = cmd().(pathResolvedMsg)
+	if msg.err == nil {
+		t.Fatalf("resolving a file as directory should fail, got path=%q", msg.path)
+	}
+
+	// Mkdir targets the originating pane even if activePane switches before completion,
+	// and fails when directory already exists.
+	cmd = m.beginMkdir(paneLeft, "fresh")
+	res := cmd().(sftpActionResultMsg)
+	if res.err != nil || !res.hasPane || res.pane != paneLeft {
+		t.Fatalf("mkdir result = %#v", res)
+	}
+	cmdDup := m.beginMkdir(paneLeft, "fresh")
+	if dupRes := cmdDup().(sftpActionResultMsg); dupRes.err == nil {
+		t.Fatal("mkdir on existing directory should return error")
+	}
+}
+
+func TestTransfersScrollingAndBounds(t *testing.T) {
+	m := testSFTPModel(t)
+	m.height = 12 // transfersBodyHeight = 12 - 7 = 5 rows
+	m.activeTab = tabTransfers
+	m.sftp.jobs = make([]transfer.JobInfo, 10)
+	for i := range m.sftp.jobs {
+		m.sftp.jobs[i] = transfer.JobInfo{
+			ID:      fmt.Sprintf("job-%d", i+1),
+			State:   transfer.JobDone,
+			Current: fmt.Sprintf("file-%02d.bin", i+1),
+		}
+	}
+	for i := 0; i < 8; i++ {
+		m = press(m, tea.Key{Code: tea.KeyDown})
+	}
+	if m.sftp.transferCursor != 8 || m.sftp.transferOffset == 0 {
+		t.Fatalf("cursor=%d offset=%d", m.sftp.transferCursor, m.sftp.transferOffset)
+	}
+	out := m.render()
+	if !strings.Contains(out, "file-09.bin") {
+		t.Errorf("scrolled transfers view missing selected job:\n%s", out)
+	}
+	// Clicking footer line must not select an off-screen job.
+	prev := m.sftp.transferCursor
+	updated, _ := m.Update(tea.MouseClickMsg(tea.Mouse{X: 5, Y: m.height - 1, Button: tea.MouseLeft}))
+	m = updated.(Model)
+	if m.sftp.transferCursor != prev {
+		t.Fatalf("footer click changed transferCursor from %d to %d", prev, m.sftp.transferCursor)
 	}
 }

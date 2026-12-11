@@ -186,12 +186,12 @@ func (m Model) renderBody(width, height int) []string {
 func (m Model) renderHosts(width, height int) []string {
 	lines := make([]string, 0, height)
 	if m.loading && len(m.all) == 0 {
-		lines = append(lines, "", "  "+statusStyle.Render("Reading ssh config..."))
+		lines = append(lines, "", fit("  "+statusStyle.Render("Reading ssh config..."), width))
 		return lines
 	}
 	if m.loadErr != nil && len(m.all) == 0 {
-		lines = append(lines, "", "  "+errorStyle.Render("Error: "+m.loadErr.Error()),
-			"", "  "+statusStyle.Render("Press r to retry."))
+		lines = append(lines, "", fit("  "+errorStyle.Render("Error: "+m.loadErr.Error()), width),
+			"", fit("  "+statusStyle.Render("Press r to retry."), width))
 		return lines
 	}
 	if len(m.visible) == 0 {
@@ -234,25 +234,25 @@ func (m Model) renderEmptyHosts(width, height int) []string {
 	var lines []string
 	lines = append(lines, "")
 	if m.query != "" {
-		lines = append(lines, "  "+statusStyle.Render("No hosts match "+fmt.Sprintf("%q", m.query)+"."))
-		lines = append(lines, "  "+statusStyle.Render("Press esc to clear the filter."))
-		return lines
+		lines = append(lines, fit("  "+statusStyle.Render("No hosts match "+fmt.Sprintf("%q", m.query)+"."), width))
+		lines = append(lines, fit("  "+statusStyle.Render("Press esc to clear the filter."), width))
+		return padLines(lines, height)
 	}
 	if counts.Unsupported > 0 && counts.Total == counts.Unsupported {
-		lines = append(lines, "  "+warnStyle.Render("All configured hosts use ProxyCommand."))
-		lines = append(lines, "  "+statusStyle.Render("ProxyCommand is not supported by this tool."))
-		return lines
+		lines = append(lines, fit("  "+warnStyle.Render("All configured hosts use ProxyCommand."), width))
+		lines = append(lines, fit("  "+statusStyle.Render("ProxyCommand is not supported by this tool."), width))
+		return padLines(lines, height)
 	}
 	if counts.GitHidden > 0 || counts.Forced > 0 {
-		lines = append(lines, "  "+statusStyle.Render("All hosts are hidden by filters."))
+		lines = append(lines, fit("  "+statusStyle.Render("All hosts are hidden by filters."), width))
 		if counts.GitHidden > 0 {
-			lines = append(lines, "  "+statusStyle.Render("Press a to show git-like hosts."))
+			lines = append(lines, fit("  "+statusStyle.Render("Press a to show git-like hosts."), width))
 		}
-		return lines
+		return padLines(lines, height)
 	}
-	lines = append(lines, "  "+statusStyle.Render("No hosts found in the ssh config."))
-	lines = append(lines, "  "+statusStyle.Render("Use --ssh-config to point at another file."))
-	return lines
+	lines = append(lines, fit("  "+statusStyle.Render("No hosts found in the ssh config."), width))
+	lines = append(lines, fit("  "+statusStyle.Render("Use --ssh-config to point at another file."), width))
+	return padLines(lines, height)
 }
 
 func (m Model) badges(e host.Entry) string {
@@ -271,11 +271,16 @@ func (m Model) badges(e host.Entry) string {
 
 func (m Model) renderWarnings(width, height int) []string {
 	lines := make([]string, 0, height)
-	lines = append(lines, "  "+warnStyle.Render(fmt.Sprintf("%d warning(s)", len(m.warnings))))
-	for i, warning := range m.warnings {
-		if len(lines) >= height {
-			break
-		}
+	rows := max(1, height-1)
+	start := clamp(m.warningOffset, 0, max(0, len(m.warnings)-rows))
+	end := min(len(m.warnings), start+rows)
+	header := fmt.Sprintf("%d warning(s)", len(m.warnings))
+	if len(m.warnings) > rows {
+		header += fmt.Sprintf(" (%d-%d)", start+1, end)
+	}
+	lines = append(lines, fit("  "+warnStyle.Render(header), width))
+	for i := start; i < end; i++ {
+		warning := m.warnings[i]
 		file := warning.File
 		if file != "" {
 			file = filepath.Base(file)
@@ -286,10 +291,7 @@ func (m Model) renderWarnings(width, height int) []string {
 		} else if file != "" {
 			prefix += file + "  "
 		}
-		lines = append(lines, fit(prefix+warning.Message, width))
-		if i == height-2 {
-			break
-		}
+		lines = append(lines, fit(prefix+safeName(warning.Message), width))
 	}
 	return lines
 }
@@ -323,7 +325,7 @@ func (m Model) renderFooter(width int) [2]string {
 	case m.quitConfirm:
 		second = "y quit · n cancel"
 	case m.showWarnings:
-		second = "w/esc close warnings  q quit"
+		second = "w/esc/q close warnings · ↑↓ scroll"
 	case m.toast != "":
 		second = m.toast
 	case m.searchFocused:
@@ -422,14 +424,14 @@ func (m Model) renderHostCard(e host.Entry, selected bool) [hostCardHeight]strin
 	top := "╭" + strings.Repeat("─", inner) + "╮"
 	bottom := "╰" + strings.Repeat("─", inner) + "╯"
 
-	alias := " " + e.Alias
+	alias := " " + safeName(e.Alias)
 	badges := m.badges(e)
 	if badges != "" {
 		alias = padBetween(alias, badges, inner)
 	} else {
 		alias = pad(alias, inner)
 	}
-	detail := " " + e.Target() + "  " + e.User
+	detail := " " + safeName(e.Target()) + "  " + safeName(e.User)
 	detail = pad(detail, inner)
 
 	borderStyle := statusStyle

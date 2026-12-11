@@ -217,11 +217,11 @@ Host dup
 func TestIncludeCycleAndMissingRoot(t *testing.T) {
 	loader := testLoader(t, `Include a
 `, map[string]string{
-		"a": `Host one
-Include b
+		"a": `Include b
+Host one
 `,
-		"b": `Host two
-Include a
+		"b": `Include a
+Host two
 `,
 	})
 	result, err := loader.Load()
@@ -256,5 +256,143 @@ Include a
 	}
 	if len(missingResult.Warnings) == 0 {
 		t.Fatal("expected missing config warning")
+	}
+}
+
+func TestConditionalIncludeScopeAndOrdering(t *testing.T) {
+	loader := testLoader(t, `Host web
+    HostName 10.0.0.10
+    Include config.d/web_common
+    User after_include
+
+Host db
+    HostName 10.0.0.20
+
+Match host db
+    Include config.d/match_ignored
+`, map[string]string{
+		"config.d/web_common": `User from_include
+Port 2222
+
+Host unreachable_other
+    HostName 10.0.0.99
+`,
+		"config.d/match_ignored": `Host from_match
+    HostName 10.0.0.88
+`,
+	})
+
+	result, err := loader.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hosts := byAlias(t, result)
+	// web_common appears BEFORE "User after_include", so from_include wins for web.
+	if got := hosts["web"].User; got != "from_include" {
+		t.Errorf("web user = %q, want from_include", got)
+	}
+	if got := hosts["web"].Port; got != 2222 {
+		t.Errorf("web port = %d, want 2222", got)
+	}
+	// Conditional Include inside Host web must NOT pollute Host db.
+	if got := hosts["db"].User; got == "from_include" {
+		t.Errorf("db user should not inherit conditional Include from Host web")
+	}
+	if got := hosts["db"].Port; got != 22 {
+		t.Errorf("db port = %d, want 22", got)
+	}
+	// Host inside Host web conditional Include that does not match web must not be extracted.
+	if _, ok := hosts["unreachable_other"]; ok {
+		t.Errorf("unreachable_other should not be extracted from conditional Include")
+	}
+	// Include inside Match block must be ignored.
+	if _, ok := hosts["from_match"]; ok {
+		t.Errorf("from_match should not be loaded from Match block")
+	}
+}
+
+func TestIncludeUnderWildcardHostStillExtractsAliases(t *testing.T) {
+	loader := testLoader(t, `Host *
+    ServerAliveInterval 60
+
+Include config.d/hosts
+`, map[string]string{
+		"config.d/hosts": `Host app1
+    HostName 10.0.1.1
+    User ubuntu
+`,
+	})
+
+	result, err := loader.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hosts := byAlias(t, result)
+	if h, ok := hosts["app1"]; !ok || h.User != "ubuntu" || h.HostName != "10.0.1.1" {
+		t.Fatalf("app1 = %#v, ok=%v", h, ok)
+	}
+}
+
+func TestCaseSensitiveMatchBracketsUnquoteAndComments(t *testing.T) {
+	loader := testLoader(t, `Host Prod
+    HostName 10.0.0.1
+    User upper # trailing comment
+    IdentityFile ~/keys/key#1
+    IdentityFile "~/keys/dir\\name\"quoted"
+
+Host prod
+    HostName 10.0.0.2
+    User lower
+
+Host [::1]
+    HostName ::1
+    Port 2222
+`, nil)
+
+	result, err := loader.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hosts := byAlias(t, result)
+	if hosts["Prod"].User != "upper" || hosts["prod"].User != "lower" {
+		t.Fatalf("case-sensitive resolution broken: Prod=%#v prod=%#v", hosts["Prod"], hosts["prod"])
+	}
+	if len(hosts["Prod"].IdentityFiles) != 2 ||
+		hosts["Prod"].IdentityFiles[0] != "~/keys/key#1" ||
+		hosts["Prod"].IdentityFiles[1] != `~/keys/dir\name"quoted` {
+		t.Fatalf("identity files = %#v", hosts["Prod"].IdentityFiles)
+	}
+	if h, ok := hosts["[::1]"]; !ok || h.Port != 2222 {
+		t.Fatalf("bracket host = %#v, ok=%v", h, ok)
+	}
+}
+
+func TestSymlinkIncludeCycleDetectedImmediately(t *testing.T) {
+	home := t.TempDir()
+	sshDir := filepath.Join(home, ".ssh")
+	root := filepath.Join(sshDir, "config")
+	target := filepath.Join(sshDir, "real.conf")
+	link := filepath.Join(sshDir, "link.conf")
+	writeTestFile(t, root, "Include real.conf\n")
+	writeTestFile(t, target, "Host one\nInclude link.conf\n")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+	loader := Loader{Path: root, SSHConfigDir: sshDir, Home: home}
+	result, err := loader.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundCycle := false
+	for _, w := range result.Warnings {
+		if strings.Contains(w.Message, "cycle") {
+			foundCycle = true
+		}
+		if strings.Contains(w.Message, "depth") {
+			t.Errorf("symlink cycle should trigger cycle warning, not depth exceeded: %#v", result.Warnings)
+		}
+	}
+	if !foundCycle {
+		t.Fatalf("expected cycle warning, got %#v", result.Warnings)
 	}
 }

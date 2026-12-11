@@ -1,10 +1,12 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"sshtui/internal/appconfig"
 	"sshtui/internal/host"
@@ -186,5 +188,104 @@ func TestHostGroupsByConfigFileName(t *testing.T) {
 	}
 	if strings.Count(out, "─ work ") != 1 {
 		t.Errorf("same file name should share one group header:\n%s", out)
+	}
+
+	// Visual order across groups is: config[root1, root2], work[work1, work2], home[home1].
+	// Right arrow must follow visual order rather than raw m.visible index order.
+	m.cursor = 0 // root1
+	m = press(m, tea.Key{Code: tea.KeyRight})
+	if got := m.selectedAlias(); got != "root2" {
+		t.Errorf("after right from root1, selected = %q, want root2", got)
+	}
+	m = press(m, tea.Key{Code: tea.KeyRight})
+	if got := m.selectedAlias(); got != "work1" {
+		t.Errorf("after second right, selected = %q, want work1", got)
+	}
+	m = press(m, tea.Key{Code: tea.KeyRight})
+	if got := m.selectedAlias(); got != "work2" {
+		t.Errorf("after third right, selected = %q, want work2", got)
+	}
+	m = press(m, tea.Key{Code: 'G', Text: "G"})
+	if got := m.selectedAlias(); got != "home1" {
+		t.Errorf("after G, selected = %q, want home1", got)
+	}
+	m = press(m, tea.Key{Code: 'g', Text: "g"})
+	if got := m.selectedAlias(); got != "root1" {
+		t.Errorf("after g, selected = %q, want root1", got)
+	}
+}
+
+func TestSearchSupportsLeftRightAndModalsBlockClicksAndTab(t *testing.T) {
+	m := testModel()
+	m.width = 100
+	m.height = 24
+	m.setEntries([]host.Entry{
+		{Alias: "app-1", HostName: "10.0.0.1", User: "root"},
+		{Alias: "app-2", HostName: "10.0.0.2", User: "root"},
+		{Alias: "app-3", HostName: "10.0.0.3", User: "root"},
+	}, "")
+
+	// Search focused supports left/right across cards on the same row.
+	m = press(m, tea.Key{Code: '/', Text: "/"})
+	m = press(m, tea.Key{Code: 'a', Text: "a"})
+	m = press(m, tea.Key{Code: tea.KeyRight})
+	if got := m.selectedAlias(); got != "app-2" {
+		t.Fatalf("right in search selected = %q, want app-2", got)
+	}
+	m = press(m, tea.Key{Code: tea.KeyLeft})
+	if got := m.selectedAlias(); got != "app-1" {
+		t.Fatalf("left in search selected = %q, want app-1", got)
+	}
+	m = press(m, tea.Key{Code: tea.KeyEsc})
+
+	// Warnings modal scrolls and blocks mouse click-through and Tab switching.
+	m.warnings = make([]sshconfig.Warning, 20)
+	for i := range m.warnings {
+		m.warnings[i] = sshconfig.Warning{File: "config", Line: i + 1, Message: fmt.Sprintf("warn-%02d", i+1)}
+	}
+	m = press(m, tea.Key{Code: 'w', Text: "w"})
+	if !m.showWarnings {
+		t.Fatal("expected warnings view open")
+	}
+	m = press(m, tea.Key{Code: tea.KeyTab})
+	if m.activeTab != tabHosts || !m.showWarnings {
+		t.Fatalf("Tab must not escape warnings modal: tab=%v showWarnings=%v", m.activeTab, m.showWarnings)
+	}
+	m = press(m, tea.Key{Code: tea.KeyDown})
+	if m.warningOffset != 1 {
+		t.Fatalf("warningOffset = %d, want 1", m.warningOffset)
+	}
+	// Clicking a host card area behind the warnings view must not change cursor.
+	prevCursor := m.cursor
+	updated, _ := m.Update(tea.MouseClickMsg(tea.Mouse{X: 35, Y: 5, Button: tea.MouseLeft}))
+	m = updated.(Model)
+	if m.cursor != prevCursor {
+		t.Fatalf("click penetrated warnings modal: cursor %d -> %d", prevCursor, m.cursor)
+	}
+	// Clicking top tab bar while quitConfirm is active must also be blocked.
+	m.showWarnings = false
+	m.quitConfirm = true
+	hit := m.tabRects()[1]
+	updated, _ = m.Update(tea.MouseClickMsg(tea.Mouse{X: hit.x0, Y: 0, Button: tea.MouseLeft}))
+	m = updated.(Model)
+	if m.activeTab != tabHosts {
+		t.Fatalf("click penetrated quitConfirm to switch tab: %v", m.activeTab)
+	}
+}
+
+func TestHostCardWithBadgeKeepsUniformBorderWidth(t *testing.T) {
+	m := testModel()
+	m.width = 80
+	card := m.renderHostCard(host.Entry{
+		Alias:     "very-long-production-host-alias",
+		HostName:  "10.0.0.1",
+		User:      "deploy",
+		ProxyJump: "bastion",
+	}, false)
+	wantW := lipgloss.Width(card[0])
+	for i, line := range card {
+		if got := lipgloss.Width(line); got != wantW {
+			t.Errorf("card line %d width = %d, want %d: %q", i, got, wantW, line)
+		}
 	}
 }

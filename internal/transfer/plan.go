@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+	"strings"
 
 	"sshtui/internal/vfs"
 )
@@ -86,11 +87,18 @@ func BuildPlan(ctx context.Context, direction Direction, host string, srcFS, dst
 			return nil, fmt.Errorf("stat %s: %w", source, err)
 		}
 		base := srcFS.Base(source)
+		if !isSafeEntryName(base) {
+			plan.Warnings = append(plan.Warnings, "skipped unsafe name: "+source)
+			continue
+		}
 		if info.IsSymlink {
 			plan.Warnings = append(plan.Warnings, "skipped symlink: "+source)
 			continue
 		}
 		if info.IsDir {
+			if sameFilesystem(srcFS, dstFS) && isSubpath(source, dstDir) {
+				return nil, fmt.Errorf("cannot copy directory %s into itself (%s)", source, dstDir)
+			}
 			if err := walkSource(ctx, plan, srcFS, dstFS, source, base, dstDir); err != nil {
 				return nil, err
 			}
@@ -130,6 +138,10 @@ func walkSource(ctx context.Context, plan *Plan, srcFS, dstFS vfs.FS, dir, rel, 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if !isSafeEntryName(child.Name) {
+			plan.Warnings = append(plan.Warnings, "skipped unsafe name: "+child.Name)
+			continue
+		}
 		childRel := path.Join(rel, child.Name)
 		childPath := srcFS.Join(dir, child.Name)
 		if child.IsSymlink {
@@ -158,6 +170,10 @@ func walkSource(ctx context.Context, plan *Plan, srcFS, dstFS vfs.FS, dir, rel, 
 
 func addEntry(ctx context.Context, plan *Plan, dstFS vfs.FS, entry Entry, dstDir string) {
 	entry.DstPath = dstFS.Join(dstDir, entry.RelPath)
+	if !isStrictlyWithinDir(dstDir, entry.DstPath) {
+		plan.Warnings = append(plan.Warnings, "skipped path escaping destination: "+entry.RelPath)
+		return
+	}
 	plan.Entries = append(plan.Entries, entry)
 
 	if dstFS != nil {
@@ -179,4 +195,49 @@ func addEntry(ctx context.Context, plan *Plan, dstFS vfs.FS, entry Entry, dstDir
 	}
 	plan.TotalFiles++
 	plan.TotalBytes += entry.Size
+}
+
+func isSafeEntryName(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	return !strings.ContainsAny(name, "/\\\x00")
+}
+
+func sameFilesystem(srcFS, dstFS vfs.FS) bool {
+	if srcFS == nil || dstFS == nil {
+		return false
+	}
+	if srcFS == dstFS {
+		return true
+	}
+	return srcFS.Kind() == "local" && dstFS.Kind() == "local"
+}
+
+func cleanPOSIX(p string) string {
+	return path.Clean(strings.ReplaceAll(p, "\\", "/"))
+}
+
+func isSubpath(parent, child string) bool {
+	p := cleanPOSIX(parent)
+	c := cleanPOSIX(child)
+	if p == c {
+		return true
+	}
+	if p == "/" {
+		return strings.HasPrefix(c, "/")
+	}
+	return strings.HasPrefix(c, p+"/")
+}
+
+func isStrictlyWithinDir(dir, target string) bool {
+	d := cleanPOSIX(dir)
+	t := cleanPOSIX(target)
+	if d == t {
+		return false
+	}
+	if d == "/" {
+		return strings.HasPrefix(t, "/") && len(t) > 1
+	}
+	return strings.HasPrefix(t, d+"/")
 }

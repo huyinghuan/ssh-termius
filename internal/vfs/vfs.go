@@ -26,6 +26,7 @@ type FS interface {
 	Lstat(ctx context.Context, path string) (FileInfo, error)
 	Open(ctx context.Context, path string) (io.ReadCloser, error)
 	Create(ctx context.Context, path string, mode fs.FileMode) (io.WriteCloser, error)
+	Mkdir(ctx context.Context, path string, mode fs.FileMode) error
 	MkdirAll(ctx context.Context, path string, mode fs.FileMode) error
 	Rename(ctx context.Context, oldPath, newPath string) error
 	Remove(ctx context.Context, path string) error

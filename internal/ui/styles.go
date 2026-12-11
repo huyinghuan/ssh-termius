@@ -47,6 +47,13 @@ var (
 	paneSelectedStyle = lipgloss.NewStyle().
 				Foreground(lipgloss.Color("255")).
 				Background(lipgloss.Color("238"))
+	paneMarkedStyle = lipgloss.NewStyle().
+			Foreground(colorGreen).
+			Bold(true)
+	paneCursorMarkedStyle = lipgloss.NewStyle().
+				Foreground(colorGreen).
+				Background(lipgloss.Color("238")).
+				Bold(true)
 	dialogTitleStyle  = lipgloss.NewStyle().Foreground(colorWarn).Bold(true)
 	progressDoneStyle = lipgloss.NewStyle().Foreground(colorGreen)
 	progressTodoStyle = lipgloss.NewStyle().Foreground(colorDim)

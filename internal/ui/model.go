@@ -50,6 +50,7 @@ type Model struct {
 	offset        int
 	showHidden    bool
 	showWarnings  bool
+	warningOffset int
 
 	toast       string
 	quitConfirm bool
@@ -187,18 +188,43 @@ func (m Model) listHeight() int {
 }
 
 func (m *Model) moveCursor(delta int) {
-	if len(m.visible) == 0 {
+	layout := m.buildHostLayout()
+	if len(layout.order) == 0 {
 		m.cursor = 0
 		m.offset = 0
 		return
 	}
-	m.cursor += delta
-	if m.cursor < 0 {
+	pos := 0
+	for i, idx := range layout.order {
+		if idx == m.cursor {
+			pos = i
+			break
+		}
+	}
+	pos = clamp(pos+delta, 0, len(layout.order)-1)
+	m.cursor = layout.order[pos]
+	m.ensureCursorVisible()
+}
+
+func (m *Model) moveHome() {
+	layout := m.buildHostLayout()
+	if len(layout.order) == 0 {
 		m.cursor = 0
+		m.offset = 0
+		return
 	}
-	if m.cursor >= len(m.visible) {
-		m.cursor = len(m.visible) - 1
+	m.cursor = layout.order[0]
+	m.ensureCursorVisible()
+}
+
+func (m *Model) moveEnd() {
+	layout := m.buildHostLayout()
+	if len(layout.order) == 0 {
+		m.cursor = 0
+		m.offset = 0
+		return
 	}
+	m.cursor = layout.order[len(layout.order)-1]
 	m.ensureCursorVisible()
 }
 
@@ -284,7 +310,7 @@ func (m *Model) moveVertical(delta int) {
 
 func (m *Model) movePage(delta int) {
 	layout := m.buildHostLayout()
-	if len(layout.cards) == 0 {
+	if len(layout.order) == 0 {
 		return
 	}
 	height := m.listHeight()
@@ -294,17 +320,18 @@ func (m *Model) movePage(delta int) {
 
 	target := -1
 	if delta >= 0 {
-		for i, pos := range layout.cards {
-			if pos.y >= newOffset {
-				target = i
+		for _, idx := range layout.order {
+			if layout.cards[idx].y >= newOffset {
+				target = idx
 				break
 			}
 		}
 	} else {
-		for i := len(layout.cards) - 1; i >= 0; i-- {
-			pos := layout.cards[i]
+		for i := len(layout.order) - 1; i >= 0; i-- {
+			idx := layout.order[i]
+			pos := layout.cards[idx]
 			if pos.y+hostCardHeight <= newOffset+height {
-				target = i
+				target = idx
 				break
 			}
 		}
@@ -314,6 +341,22 @@ func (m *Model) movePage(delta int) {
 	}
 	m.cursor = target
 	m.ensureCursorVisible()
+}
+
+func (m *Model) scrollWarnings(delta int) {
+	rows := max(1, m.listHeight()-1)
+	maxOff := max(0, len(m.warnings)-rows)
+	m.warningOffset = clamp(m.warningOffset+delta, 0, maxOff)
+}
+
+func (m Model) hasBlockingModal() bool {
+	if m.quitConfirm || m.showWarnings {
+		return true
+	}
+	if m.activeTab == tabSFTP && m.sftp != nil && m.sftp.hasModal() {
+		return true
+	}
+	return false
 }
 
 func abs(v int) int {
@@ -363,6 +406,7 @@ func (m *Model) activateTab(t tabKind) tea.Cmd {
 	case tabTransfers:
 		if s := m.sftp; s != nil {
 			s.updateJobs()
+			s.fixTransferOffset(m.transfersBodyHeight())
 			if s.transfers != nil && s.transfers.ActiveCount() > 0 && !s.tickRunning {
 				s.tickRunning = true
 				return transferTickCmd()

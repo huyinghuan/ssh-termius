@@ -26,6 +26,7 @@ type Loader struct {
 
 type block struct {
 	patterns   []string
+	outer      [][]string
 	directives []directive
 	sourceFile string
 	sourceLine int
@@ -68,7 +69,7 @@ func (l Loader) Load() (Result, error) {
 		stack:  make(map[string]bool),
 	}
 
-	blocks, err := p.parseFile(l.Path, 0)
+	blocks, err := p.parseFile(l.Path, 0, nil)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			p.warnings = append(p.warnings, Warning{
@@ -111,22 +112,41 @@ func expandHome(path, home string) string {
 	return path
 }
 
-func (p *parser) parseFile(path string, depth int) ([]block, error) {
+func canonicalFilePath(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return real
+	}
+	return abs
+}
+
+func cloneOuter(outer [][]string, extra []string) [][]string {
+	out := make([][]string, 0, len(outer)+1)
+	for _, g := range outer {
+		out = append(out, append([]string(nil), g...))
+	}
+	if len(extra) > 0 {
+		out = append(out, append([]string(nil), extra...))
+	}
+	return out
+}
+
+func (p *parser) parseFile(path string, depth int, outer [][]string) ([]block, error) {
 	if depth > maxIncludeDepth {
 		p.warn(path, 0, "Include depth exceeded; file ignored")
 		return nil, nil
 	}
 
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		abs = path
-	}
-	if p.stack[abs] {
+	canonical := canonicalFilePath(path)
+	if p.stack[canonical] {
 		p.warn(path, 0, "Include cycle detected; file ignored")
 		return nil, nil
 	}
-	p.stack[abs] = true
-	defer delete(p.stack, abs)
+	p.stack[canonical] = true
+	defer delete(p.stack, canonical)
 
 	f, err := os.Open(path)
 	if err != nil {
@@ -136,6 +156,14 @@ func (p *parser) parseFile(path string, depth int) ([]block, error) {
 
 	var blocks []block
 	current := -1
+	var activePatterns []string
+	activeIsMatch := false
+	activeImplicit := false
+	activeSourceLine := 0
+	// splitAfterInclude forces subsequent directives in the same Host/implicit
+	// block to open a new block after included blocks, preserving first-match order.
+	splitAfterInclude := false
+
 	scanner := bufio.NewScanner(f)
 	// Allow long ProxyCommand/IdentityFile lines.
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
@@ -161,31 +189,69 @@ func (p *parser) parseFile(path string, depth int) ([]block, error) {
 			}
 			blocks = append(blocks, block{
 				patterns:   patterns,
+				outer:      cloneOuter(outer, nil),
 				sourceFile: path,
 				sourceLine: lineNo,
 			})
 			current = len(blocks) - 1
+			activePatterns = patterns
+			activeIsMatch = false
+			activeImplicit = false
+			activeSourceLine = lineNo
+			splitAfterInclude = false
 		case "match":
 			blocks = append(blocks, block{
 				patterns:   splitFields(value),
+				outer:      cloneOuter(outer, nil),
 				sourceFile: path,
 				sourceLine: lineNo,
 				isMatch:    true,
 			})
 			current = len(blocks) - 1
+			activePatterns = nil
+			activeIsMatch = true
+			activeImplicit = false
+			activeSourceLine = lineNo
+			splitAfterInclude = false
 			p.warn(path, lineNo, "Match blocks are not supported and will be ignored")
 		case "include":
-			included := p.parseInclude(value, path, lineNo, depth)
+			if activeIsMatch {
+				p.warn(path, lineNo, "Include inside Match block is not supported and will be ignored")
+				continue
+			}
+			childOuter := cloneOuter(outer, nil)
+			if len(activePatterns) > 0 && !activeImplicit {
+				childOuter = cloneOuter(outer, activePatterns)
+			}
+			included := p.parseInclude(value, path, lineNo, depth, childOuter)
 			blocks = append(blocks, included...)
+			splitAfterInclude = true
 		default:
-			if current < 0 {
+			if current < 0 || splitAfterInclude {
+				patterns := []string{"*"}
+				implicit := true
+				srcLine := lineNo
+				isMatch := activeIsMatch
+				if len(activePatterns) > 0 && !activeImplicit && !activeIsMatch {
+					patterns = append([]string(nil), activePatterns...)
+					implicit = false
+					srcLine = activeSourceLine
+				}
 				blocks = append(blocks, block{
-					patterns:   []string{"*"},
+					patterns:   patterns,
+					outer:      cloneOuter(outer, nil),
 					sourceFile: path,
-					sourceLine: lineNo,
-					implicit:   true,
+					sourceLine: srcLine,
+					implicit:   implicit,
+					isMatch:    isMatch,
 				})
 				current = len(blocks) - 1
+				if implicit && !isMatch {
+					activePatterns = patterns
+					activeImplicit = true
+					activeSourceLine = srcLine
+				}
+				splitAfterInclude = false
 			}
 			blocks[current].directives = append(blocks[current].directives, directive{
 				key:   key,
@@ -200,7 +266,7 @@ func (p *parser) parseFile(path string, depth int) ([]block, error) {
 	return blocks, nil
 }
 
-func (p *parser) parseInclude(value, sourceFile string, sourceLine, depth int) []block {
+func (p *parser) parseInclude(value, sourceFile string, sourceLine, depth int, outer [][]string) []block {
 	var out []block
 	for _, raw := range splitFields(value) {
 		pattern := expandHome(raw, p.loader.Home)
@@ -222,7 +288,7 @@ func (p *parser) parseInclude(value, sourceFile string, sourceLine, depth int) [
 			if info.IsDir() {
 				continue
 			}
-			blocks, err := p.parseFile(match, depth+1)
+			blocks, err := p.parseFile(match, depth+1, outer)
 			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
 					continue
@@ -287,22 +353,33 @@ func parseLine(raw string) (key, value string, ok bool) {
 func stripComment(line string) string {
 	inQuote := false
 	escaped := false
+	seenNonSpace := false
 	for i := 0; i < len(line); i++ {
 		c := line[i]
 		if escaped {
 			escaped = false
+			seenNonSpace = true
 			continue
 		}
 		if c == '\\' && inQuote {
 			escaped = true
+			seenNonSpace = true
 			continue
 		}
 		if c == '"' {
 			inQuote = !inQuote
+			seenNonSpace = true
 			continue
 		}
 		if c == '#' && !inQuote {
-			return line[:i]
+			// Treat leading '#' or whitespace-preceded '#' as comments, while
+			// preserving literal '#' inside unquoted tokens (e.g. key#1).
+			if !seenNonSpace || line[i-1] == ' ' || line[i-1] == '\t' {
+				return line[:i]
+			}
+		}
+		if c != ' ' && c != '\t' {
+			seenNonSpace = true
 		}
 	}
 	return line
@@ -347,10 +424,27 @@ func splitFields(value string) []string {
 
 func unquote(value string) string {
 	value = strings.TrimSpace(value)
-	if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
-		value = value[1 : len(value)-1]
+	if len(value) < 2 || value[0] != '"' || value[len(value)-1] != '"' {
+		return value
 	}
-	value = strings.ReplaceAll(value, `\"`, `"`)
-	value = strings.ReplaceAll(value, `\\`, `\`)
-	return value
+	inner := value[1 : len(value)-1]
+	var b strings.Builder
+	b.Grow(len(inner))
+	escaped := false
+	for _, r := range inner {
+		if escaped {
+			b.WriteRune(r)
+			escaped = false
+			continue
+		}
+		if r == '\\' {
+			escaped = true
+			continue
+		}
+		b.WriteRune(r)
+	}
+	if escaped {
+		b.WriteByte('\\')
+	}
+	return b.String()
 }

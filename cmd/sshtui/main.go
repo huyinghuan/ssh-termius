@@ -6,6 +6,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 	"text/tabwriter"
 
 	tea "charm.land/bubbletea/v2"
@@ -73,7 +75,19 @@ func run(args []string) int {
 
 	model := ui.New(cfg, loader, l, opts.all)
 	program := tea.NewProgram(model)
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGHUP, syscall.SIGTERM)
+	stopSig := make(chan struct{})
+	go func() {
+		select {
+		case <-sigCh:
+			program.Quit()
+		case <-stopSig:
+		}
+	}()
 	final, err := program.Run()
+	signal.Stop(sigCh)
+	close(stopSig)
 	switch fm := final.(type) {
 	case ui.Model:
 		fm.Close()
@@ -189,9 +203,13 @@ func runList(cfg appconfig.Config, loader sshconfig.Loader, opts options) int {
 	}
 
 	if opts.json {
+		warnings := result.Warnings
+		if warnings == nil {
+			warnings = []sshconfig.Warning{}
+		}
 		data, err := json.MarshalIndent(listOutput{
 			Hosts:    output,
-			Warnings: result.Warnings,
+			Warnings: warnings,
 		}, "", "  ")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "sshtui:", err)

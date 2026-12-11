@@ -34,6 +34,7 @@ type Manager struct {
 
 	mu      sync.Mutex
 	masters map[string]masterState
+	locks   map[string]*sync.Mutex
 }
 
 type masterState struct {
@@ -50,16 +51,12 @@ func NewManager(cfg appconfig.Config) (*Manager, error) {
 	if _, err := exec.LookPath(binary); err != nil {
 		return nil, fmt.Errorf("find ssh binary %q: %w", binary, err)
 	}
-	dir, err := os.MkdirTemp("/tmp", fmt.Sprintf("sshtui-%d-", os.Getuid()))
+	dir, err := createSocketDir()
 	if err != nil {
-		return nil, fmt.Errorf("create control socket directory: %w", err)
+		return nil, err
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		_ = os.RemoveAll(dir)
-		return nil, fmt.Errorf("secure control socket directory: %w", err)
-	}
-	persist := cfg.SFTP.ControlPersist
-	if persist == "" {
+	persist := strings.TrimSpace(cfg.SFTP.ControlPersist)
+	if !appconfig.ValidControlPersist(persist) {
 		persist = "10m"
 	}
 	return &Manager{
@@ -69,7 +66,39 @@ func NewManager(cfg appconfig.Config) (*Manager, error) {
 		persist:   persist,
 		dir:       dir,
 		masters:   make(map[string]masterState),
+		locks:     make(map[string]*sync.Mutex),
 	}, nil
+}
+
+func (m *Manager) aliasLock(alias string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.locks == nil {
+		m.locks = make(map[string]*sync.Mutex)
+	}
+	l, ok := m.locks[alias]
+	if !ok {
+		l = &sync.Mutex{}
+		m.locks[alias] = l
+	}
+	return l
+}
+
+func createSocketDir() (string, error) {
+	prefix := fmt.Sprintf("sshtui-%d-", os.Getuid())
+	dir, err := os.MkdirTemp("/tmp", prefix)
+	if err != nil {
+		// Fall back to os.TempDir when /tmp is unavailable (e.g. restricted containers).
+		dir, err = os.MkdirTemp("", prefix)
+		if err != nil {
+			return "", fmt.Errorf("create control socket directory: %w", err)
+		}
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", fmt.Errorf("secure control socket directory: %w", err)
+	}
+	return dir, nil
 }
 
 // Socket returns the control socket path for an alias.
@@ -90,6 +119,12 @@ func (m *Manager) baseArgs() []string {
 // passphrase, or host-key prompt is disabled. Callers should fall back to
 // InteractiveCommand when this returns an error.
 func (m *Manager) EnsureFast(alias string) error {
+	if err := validateAlias(alias); err != nil {
+		return err
+	}
+	lock := m.aliasLock(alias)
+	lock.Lock()
+	defer lock.Unlock()
 	if m.Check(alias) {
 		m.track(alias)
 		return nil
@@ -125,16 +160,22 @@ func (m *Manager) EnsureFast(alias string) error {
 
 // InteractiveCommand returns a command that can be run with tea.ExecProcess so
 // the user can answer password/OTP/host-key prompts in the terminal.
-func (m *Manager) InteractiveCommand(alias string) *exec.Cmd {
+func (m *Manager) InteractiveCommand(alias string) (*exec.Cmd, error) {
+	if err := validateAlias(alias); err != nil {
+		return nil, err
+	}
 	m.track(alias)
 	cmd := exec.Command(m.sshBinary, m.masterArgs(alias, false)...)
 	cmd.Env = os.Environ()
-	return cmd
+	return cmd, nil
 }
 
 // SFTPCommand builds the `ssh -s sftp` subprocess command that reuses the
 // master socket. Its stdout/stdin are wired to pkg/sftp.
-func (m *Manager) SFTPCommand(alias string) *exec.Cmd {
+func (m *Manager) SFTPCommand(alias string) (*exec.Cmd, error) {
+	if err := validateAlias(alias); err != nil {
+		return nil, err
+	}
 	args := m.baseArgs()
 	socket := m.Socket(alias)
 	args = append(args,
@@ -142,9 +183,14 @@ func (m *Manager) SFTPCommand(alias string) *exec.Cmd {
 		"-T",
 		"-o", "BatchMode=yes",
 		"-o", "LogLevel=ERROR",
-		"-s", alias, "sftp",
+		"-o", "RemoteCommand=none",
+		"-o", "ClearAllForwardings=yes",
+		"-o", "ForwardX11=no",
+		"-o", "PermitLocalCommand=no",
+		"-o", "RequestTTY=no",
+		"-s", "--", alias, "sftp",
 	)
-	return exec.Command(m.sshBinary, args...)
+	return exec.Command(m.sshBinary, args...), nil
 }
 
 func (m *Manager) masterArgs(alias string, batch bool) []string {
@@ -153,22 +199,58 @@ func (m *Manager) masterArgs(alias string, batch bool) []string {
 	args = append(args,
 		"-M",
 		"-S", socket,
+		"-T",
 		"-o", "ControlMaster=yes",
-		"-o", "ControlPath="+socket,
+		"-o", "ControlPath="+escapeControlPath(socket),
 		"-o", "ControlPersist="+m.persist,
+		"-o", "RemoteCommand=none",
+		"-o", "ClearAllForwardings=yes",
+		"-o", "ForwardX11=no",
+		"-o", "PermitLocalCommand=no",
+		"-o", "RequestTTY=no",
 	)
 	if batch {
-		args = append(args, "-o", "BatchMode=yes")
+		args = append(args,
+			"-o", "BatchMode=yes",
+			"-o", "LogLevel=ERROR",
+		)
 	}
-	args = append(args, "-f", alias, "true")
+	args = append(args, "-f", "-N", "--", alias)
 	return args
+}
+
+func escapeControlPath(p string) string {
+	return strings.ReplaceAll(p, "%", "%%")
+}
+
+func validateAlias(alias string) error {
+	if strings.TrimSpace(alias) == "" {
+		return errors.New("empty host alias")
+	}
+	if strings.HasPrefix(alias, "-") {
+		return fmt.Errorf("host alias %q starts with '-'", alias)
+	}
+	if strings.IndexFunc(alias, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\r' || r == '\n' || r < 0x20 || r == 0x7f
+	}) >= 0 {
+		return fmt.Errorf("host alias %q contains whitespace or control characters", alias)
+	}
+	return nil
 }
 
 // Check reports whether a live master exists for alias.
 func (m *Manager) Check(alias string) bool {
+	if err := validateAlias(alias); err != nil {
+		return false
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), checkTimeout)
 	defer cancel()
-	args := append(m.baseArgs(), "-S", m.Socket(alias), "-o", "BatchMode=yes", "-O", "check", alias)
+	args := append(m.baseArgs(),
+		"-S", m.Socket(alias),
+		"-o", "BatchMode=yes",
+		"-o", "PermitLocalCommand=no",
+		"-O", "check", "--", alias,
+	)
 	cmd := exec.CommandContext(ctx, m.sshBinary, args...)
 	cmd.Stdout = nil
 	cmd.Stderr = nil
@@ -196,9 +278,19 @@ func (m *Manager) track(alias string) {
 
 // Close terminates one master.
 func (m *Manager) Close(alias string) error {
+	if err := validateAlias(alias); err != nil {
+		return err
+	}
+	lock := m.aliasLock(alias)
+	lock.Lock()
+	defer lock.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), checkTimeout)
 	defer cancel()
-	args := append(m.baseArgs(), "-S", m.Socket(alias), "-O", "exit", alias)
+	args := append(m.baseArgs(),
+		"-S", m.Socket(alias),
+		"-o", "PermitLocalCommand=no",
+		"-O", "exit", "--", alias,
+	)
 	cmd := exec.CommandContext(ctx, m.sshBinary, args...)
 	_ = cmd.Run() // exit is best-effort; stale sockets are also removed below.
 

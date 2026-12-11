@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // Local is an os-backed filesystem.
@@ -66,6 +67,16 @@ func (l *Local) Create(ctx context.Context, path string, mode fs.FileMode) (io.W
 	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode.Perm())
 }
 
+func (l *Local) Mkdir(ctx context.Context, path string, mode fs.FileMode) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if mode == 0 {
+		mode = 0o755
+	}
+	return os.Mkdir(path, mode.Perm())
+}
+
 func (l *Local) MkdirAll(ctx context.Context, path string, mode fs.FileMode) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -90,14 +101,24 @@ func (l *Local) Remove(ctx context.Context, path string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return os.RemoveAll(path)
+	return os.Remove(path)
 }
 
-func (l *Local) RealPath(ctx context.Context, path string) (string, error) {
+func (l *Local) RealPath(ctx context.Context, p string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	return filepath.Abs(path)
+	p = strings.TrimSpace(p)
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if p == "~" {
+				p = home
+			} else {
+				p = filepath.Join(home, p[2:])
+			}
+		}
+	}
+	return filepath.Abs(p)
 }
 
 func (l *Local) Join(elem ...string) string { return filepath.Join(elem...) }

@@ -23,6 +23,7 @@ type hostCardPos struct {
 type hostLayout struct {
 	lines      []hostLine
 	cards      []hostCardPos
+	order      []int
 	totalLines int
 }
 
@@ -51,11 +52,15 @@ func (m Model) buildHostLayout() hostLayout {
 		groups[idx].indices = append(groups[idx].indices, i)
 	}
 
-	layout := hostLayout{cards: make([]hostCardPos, len(m.visible))}
+	layout := hostLayout{
+		cards: make([]hostCardPos, len(m.visible)),
+		order: make([]int, 0, len(m.visible)),
+	}
 	line := 0
 	for _, group := range groups {
 		layout.lines = append(layout.lines, hostLine{group: group.name, part: -1})
 		line++
+		layout.order = append(layout.order, group.indices...)
 
 		for rowStart := 0; rowStart < len(group.indices); rowStart += cols {
 			rowTop := line

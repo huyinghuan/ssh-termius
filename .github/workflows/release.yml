@@ -1,4 +1,4 @@
-name: Release npm
+name: Publish npm package to GitHub Packages
 
 on:
   push:
@@ -7,26 +7,30 @@ on:
 
 permissions:
   contents: read
-  id-token: write
+  packages: write
 
 jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org
+          node-version: 24
+          package-manager-cache: false
+          registry-url: https://npm.pkg.github.com
+          scope: '@huyinghuan'
 
       - name: Verify tag matches package version
         run: |
@@ -47,9 +51,22 @@ jobs:
         run: npm run build:npm
 
       - name: Inspect package
-        run: npm pack --dry-run
+        run: npm pack --dry-run --ignore-scripts
 
-      - name: Publish to npm
-        run: npm publish --access public --provenance --ignore-scripts
+      - name: Publish to GitHub Packages
+        run: npm publish --ignore-scripts
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install the published version from GitHub Packages
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          npm install --global --prefix "$RUNNER_TEMP/smoke" --ignore-scripts \
+            --no-audit --no-fund "@huyinghuan/ssh-termius@${GITHUB_REF_NAME#v}"
+
+      - name: Check the installed launcher
+        run: |
+          version="$("$RUNNER_TEMP/smoke/bin/sshtui" --version)"
+          echo "$version"
+          test "$version" = "sshtui ${GITHUB_REF_NAME#v}"

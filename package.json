@@ -1,6 +1,6 @@
 {
-  "name": "ssh-termius",
-  "version": "0.1.0",
+  "name": "@huyinghuan/ssh-termius",
+  "version": "0.1.1",
   "description": "A terminal SSH host picker and two-endpoint SFTP browser inspired by Termius.",
   "keywords": [
     "ssh",
@@ -47,7 +47,7 @@
     "test": "node --check npm/launcher.js && sh -n scripts/build-npm.sh"
   },
   "publishConfig": {
-    "access": "public"
+    "registry": "https://npm.pkg.github.com"
   },
   "packageManager": "npm@11"
 }

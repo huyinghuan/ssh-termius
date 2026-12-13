@@ -1,7 +1,6 @@
 # ssh-termius
 
-[![npm](https://img.shields.io/npm/v/ssh-termius.svg)](https://www.npmjs.com/package/ssh-termius)
-[![license](https://img.shields.io/npm/l/ssh-termius.svg)](LICENSE)
+[GitHub Packages](https://github.com/huyinghuan/ssh-termius/pkgs/npm/ssh-termius) · [MIT license](LICENSE)
 
 A terminal SSH host picker and two-endpoint SFTP browser inspired by Termius.
 It reads your OpenSSH config, shows hosts as grouped cards, and hands the
@@ -29,21 +28,41 @@ with OpenSSH handling authentication and `pkg/sftp` handling file operations.
 
 ## Install
 
-### npm (recommended)
+### Install with npm from GitHub Packages
+
+`@huyinghuan/ssh-termius` includes prebuilt binaries for macOS and Linux on
+`arm64` and `x64`. You need Node.js 18+ for the launcher and OpenSSH for
+connections. The installed command is `sshtui`.
+
+**Sign in once.** GitHub Packages requires authentication for npm downloads.
+Use a GitHub account with read access to the package and create a
+[personal access token (classic)](https://github.com/settings/tokens)
+with `read:packages`. Enter your GitHub username and paste the token at the
+password prompt.
 
 ```bash
-npm install -g ssh-termius
+npm login --scope=@huyinghuan --registry=https://npm.pkg.github.com --auth-type=legacy
+```
+
+This routes the `@huyinghuan` scope to GitHub Packages and leaves your default
+npm registry unchanged.
+
+**Install and run**
+
+```bash
+npm install -g @huyinghuan/ssh-termius
+sshtui --version
 sshtui
 ```
 
-Or run without a global install:
+**Run without a global install**
 
 ```bash
-npx ssh-termius
+npx --package=@huyinghuan/ssh-termius sshtui
 ```
 
-The npm package bundles prebuilt binaries for macOS and Linux on `arm64` and
-`x64`. Node.js 18+ is required only for the launcher.
+To update, run `npm install -g @huyinghuan/ssh-termius@latest`.
+If you prefer to skip GitHub authentication, [build from source](#build-from-source).
 
 ### Build from source
 
@@ -60,7 +79,7 @@ To build the npm package locally:
 
 ```bash
 npm run build:npm
-npx .
+node npm/launcher.js
 ```
 
 ## Quick start
@@ -300,32 +319,30 @@ scripts/build-npm.sh  # cross-compiles macOS/Linux arm64/x64 binaries
 dist/                 # generated binaries (ignored by git)
 ```
 
-`npm publish` runs `prepack` and builds `dist/` automatically.
+`npm pack` runs `prepack` and builds `dist/` automatically.
 
 ## Releasing
 
-Binaries are **not committed** to the repository. The release workflow builds
-them from source and includes them only in the npm tarball.
+Pushing a `v*` tag starts the [release workflow](.github/workflows/release.yml).
+The tag must match the version in `package.json`. The workflow runs the Go and
+npm tests, builds all four binaries, and publishes one npm package to
+`https://npm.pkg.github.com`. It then installs that exact version from the
+registry and checks `sshtui --version` on Linux.
 
-1. Bump `version` in `package.json` and `VERSION` in `Makefile` if needed.
-2. Commit the change.
-3. Create and push a tag matching the package version:
+GitHub Actions supplies `GITHUB_TOKEN` with `packages: write`. GitHub Packages
+defaults new npm packages to private visibility. Manage who can install the
+package in [Package settings](https://github.com/huyinghuan/ssh-termius/pkgs/npm/ssh-termius).
+
+For a new release, update `package.json`, `package-lock.json`, the default
+`VERSION` in `Makefile` and the fallback version in `cmd/sshtui/main.go`.
+Commit the changes, then push the branch and matching tag.
 
 ```bash
-git tag v0.1.0
+tag="v$(node -p "require('./package.json').version")"
+git tag -a "$tag" -m "$tag"
 git push origin main
-git push origin v0.1.0
+git push origin "$tag"
 ```
-
-4. `.github/workflows/release.yml` runs on the tag:
-   - verifies the tag version matches `package.json`
-   - runs Go and npm checks
-   - cross-compiles macOS/Linux arm64/x64 binaries into `dist/` (not committed)
-   - publishes `ssh-termius` to npm with provenance
-
-The repository must have an `NPM_TOKEN` Actions secret with permission to publish
-the `ssh-termius` package. Locally, `npm login` is enough to run
-`npm publish --access public` manually.
 
 ## Security
 

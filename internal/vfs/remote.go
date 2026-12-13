@@ -87,7 +87,7 @@ func (r *Remote) Create(ctx context.Context, p string, mode fs.FileMode) (io.Wri
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	f, err := r.client.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
+	f, err := r.client.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if err != nil {
 		return nil, err
 	}
@@ -125,26 +125,10 @@ func (r *Remote) Rename(ctx context.Context, oldPath, newPath string) error {
 		}
 		return nil
 	}
-	// Try standard SFTP rename first; when the target does not exist this
-	// succeeds without touching any existing path.
-	renameErr := r.client.Rename(oldPath, newPath)
-	if renameErr == nil {
-		return nil
-	}
-	// Only fall back to removing an existing non-directory target when the
-	// source definitely exists and the target is a replaceable file/symlink.
-	if _, err := r.client.Lstat(oldPath); err != nil {
-		return fmt.Errorf("rename %s: %w", oldPath, renameErr)
-	}
-	info, err := r.client.Lstat(newPath)
-	if err != nil || info.IsDir() {
-		return fmt.Errorf("rename %s: %w", oldPath, renameErr)
-	}
-	if err := r.client.Remove(newPath); err != nil {
-		return fmt.Errorf("replace %s: %w", newPath, err)
-	}
+	// A server may allow unlink but reject rename. Never remove the original
+	// to emulate replacement when atomic replacement is unavailable.
 	if err := r.client.Rename(oldPath, newPath); err != nil {
-		return fmt.Errorf("rename %s: %w", oldPath, err)
+		return fmt.Errorf("rename %s to %s (server lacks POSIX rename): %w", oldPath, newPath, err)
 	}
 	return nil
 }

@@ -161,6 +161,24 @@ func TestRemoteOperationsAndSafeRename(t *testing.T) {
 	}
 }
 
+func TestCreateDoesNotTruncateExistingFiles(t *testing.T) {
+	for _, fs := range []FS{NewLocal(), newInProcessRemote(t)} {
+		t.Run(fs.Kind(), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "existing.txt")
+			if err := os.WriteFile(path, []byte("original"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if w, err := fs.Create(t.Context(), path, 0o644); err == nil {
+				_ = w.Close()
+				t.Error("Create succeeded on an existing file")
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != "original" {
+				t.Fatalf("existing file damaged: got %q, err=%v", got, err)
+			}
+		})
+	}
+}
+
 func TestIsSafeEntryName(t *testing.T) {
 	for _, good := range []string{"a.txt", ".gitignore", "file name (1).tar.gz"} {
 		if !isSafeEntryName(good) {

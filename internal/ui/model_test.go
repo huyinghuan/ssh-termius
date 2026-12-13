@@ -84,22 +84,6 @@ func TestHiddenToggle(t *testing.T) {
 	}
 }
 
-func TestMouseTabClick(t *testing.T) {
-	m := testModel()
-	var hit tabHit
-	for _, h := range m.tabRects() {
-		if h.tab == tabTransfers {
-			hit = h
-		}
-	}
-	msg := tea.MouseClickMsg(tea.Mouse{X: hit.x0, Y: 0, Button: tea.MouseLeft})
-	updated, _ := m.Update(msg)
-	m = updated.(Model)
-	if m.activeTab != tabTransfers {
-		t.Fatalf("active tab = %v, want Transfers", m.activeTab)
-	}
-}
-
 func TestRender(t *testing.T) {
 	m := testModel()
 	out := m.render()
@@ -215,7 +199,7 @@ func TestHostGroupsByConfigFileName(t *testing.T) {
 	}
 }
 
-func TestSearchSupportsLeftRightAndModalsBlockClicksAndTab(t *testing.T) {
+func TestSearchSupportsLeftRightAndModalsBlockTab(t *testing.T) {
 	m := testModel()
 	m.width = 100
 	m.height = 24
@@ -238,7 +222,7 @@ func TestSearchSupportsLeftRightAndModalsBlockClicksAndTab(t *testing.T) {
 	}
 	m = press(m, tea.Key{Code: tea.KeyEsc})
 
-	// Warnings modal scrolls and blocks mouse click-through and Tab switching.
+	// Warnings modal scrolls and blocks Tab switching.
 	m.warnings = make([]sshconfig.Warning, 20)
 	for i := range m.warnings {
 		m.warnings[i] = sshconfig.Warning{File: "config", Line: i + 1, Message: fmt.Sprintf("warn-%02d", i+1)}
@@ -255,21 +239,41 @@ func TestSearchSupportsLeftRightAndModalsBlockClicksAndTab(t *testing.T) {
 	if m.warningOffset != 1 {
 		t.Fatalf("warningOffset = %d, want 1", m.warningOffset)
 	}
-	// Clicking a host card area behind the warnings view must not change cursor.
-	prevCursor := m.cursor
-	updated, _ := m.Update(tea.MouseClickMsg(tea.Mouse{X: 35, Y: 5, Button: tea.MouseLeft}))
-	m = updated.(Model)
-	if m.cursor != prevCursor {
-		t.Fatalf("click penetrated warnings modal: cursor %d -> %d", prevCursor, m.cursor)
-	}
-	// Clicking top tab bar while quitConfirm is active must also be blocked.
-	m.showWarnings = false
+	m = press(m, tea.Key{Code: tea.KeyEsc})
 	m.quitConfirm = true
-	hit := m.tabRects()[1]
-	updated, _ = m.Update(tea.MouseClickMsg(tea.Mouse{X: hit.x0, Y: 0, Button: tea.MouseLeft}))
-	m = updated.(Model)
+	m = press(m, tea.Key{Code: tea.KeyTab})
+	if m.activeTab != tabHosts || !m.quitConfirm {
+		t.Fatal("Tab must not escape quit confirmation")
+	}
+}
+
+func TestKeyboardNavigationOnly(t *testing.T) {
+	m := testSFTPModel(t)
+	for _, tab := range []tabKind{tabHosts, tabSFTP, tabTransfers} {
+		m.switchTab(tab)
+		if m.View().MouseMode != tea.MouseModeNone {
+			t.Fatalf("tab %d requested mouse tracking", tab)
+		}
+		before := m.render()
+		for _, event := range []tea.Msg{
+			tea.MouseClickMsg(tea.Mouse{X: 23, Y: 0, Button: tea.MouseLeft}),
+			tea.MouseClickMsg(tea.Mouse{X: 85, Y: 5, Button: tea.MouseLeft}),
+			tea.MouseWheelMsg(tea.Mouse{X: 85, Y: 5, Button: tea.MouseWheelDown}),
+		} {
+			updated, cmd := m.Update(event)
+			m = updated.(Model)
+			if cmd != nil || m.render() != before {
+				t.Fatalf("unexpected response to %T on tab %d", event, tab)
+			}
+		}
+	}
+	m = press(m, tea.Key{Code: tea.KeyTab})
 	if m.activeTab != tabHosts {
-		t.Fatalf("click penetrated quitConfirm to switch tab: %v", m.activeTab)
+		t.Fatal("Tab should wrap to Hosts")
+	}
+	m = press(m, tea.Key{Code: tea.KeyTab, Mod: tea.ModShift})
+	if m.activeTab != tabTransfers {
+		t.Fatal("Shift+Tab should wrap to Transfers")
 	}
 }
 

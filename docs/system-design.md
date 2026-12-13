@@ -25,7 +25,7 @@
 - TUI 只负责选择、展示和编排；密码、OTP、host key、ProxyJump 全部复用原生 OpenSSH。
 - 不支持 `ProxyCommand`：解析到有效 `ProxyCommand` 的主机不进入可连接列表，只在警告和 `--list` 中说明。软件只覆盖常规 SSH 配置。
 - 应用使用顶部 Tab Bar 作为一级导航：`Hosts`、`SFTP`、`Transfers`。SFTP 从顶部 tab 进入，而不是隐藏在主机的快捷键里。
-- 不支持从 Finder 直接拖拽文件到终端；SFTP 使用双栏 + 键盘/鼠标操作。
+- 不支持从 Finder 直接拖拽文件到终端；SFTP 使用双栏 + 键盘操作。
 - 应用不读取、不保存、不复制私钥内容，不保存密码。
 
 ---
@@ -39,7 +39,7 @@
 ### 1.2 核心价值
 
 - 打开终端就能看到主机列表，不用记 alias。
-- 键盘优先，支持鼠标点击。
+- 所有页面只使用键盘操作。
 - 自动过滤 GitHub/GitLab 这类给 git 用的 SSH 配置。
 - 原生 ssh 认证与代理能力，安全边界清晰。
 - 在同一个 TUI 里完成终端连接和文件传输。
@@ -76,7 +76,7 @@
 
 | 优先级 | 内容 |
 |---|---|
-| **P0 / MVP** | 解析 `~/.ssh/config` + `Include`；主机卡片网格；搜索；键盘/鼠标选择；git 类配置过滤；原生 ssh 终端连接；SFTP 左右端点选择；双栏浏览；复制传输；传输队列/进度/取消；冲突处理；新建目录；错误提示 |
+| **P0 / MVP** | 解析 `~/.ssh/config` + `Include`；主机卡片网格；搜索；键盘选择；git 类配置过滤；原生 ssh 终端连接；SFTP 左右端点选择；双栏浏览；复制传输；传输队列/进度/取消；冲突处理；新建目录；错误提示 |
 | **P1** | 按配置文件分组、标签/收藏、最近连接、详情面板、`$EDITOR` 打开配置、`ssh -G` 精确解析、主题、中文界面；SFTP 删除/重命名、暂停/恢复/重试/续传、权限与 mtime 保留、符号链接、多会话标签、远端到远端复制、内置编辑器 |
 | **P2** | 文件预览、校验和、带宽限制、目录同步、Windows 深度适配、云同步 |
 | **明确不做** | 内嵌终端模拟器、密码保险库、自动生成密钥、修改/托管远端配置、Telnet/串口、系统级拖拽、云同步 |
@@ -95,7 +95,7 @@
   → 解析主机、过滤 git 类条目
   → 展示列表（默认选中第一项）
   → 输入关键字过滤 / 方向键移动
-  → Enter 或双击
+  → Enter
   → TUI 释放终端，系统 ssh 接管
   → 远程执行 exit / 断开
   → TUI 恢复，显示退出码提示
@@ -106,7 +106,7 @@
 
 ```text
 任意页面
-  → 点击顶部 SFTP tab（或 Tab / Ctrl+Tab 切换）
+  → 按 2 或 Tab 切换到 SFTP
   → 只打开 SFTP 工作区，不连接任何主机
   → 左侧显示端点选择器：Local 或任意 SSH 主机
   → 右侧显示端点选择器：Local 或任意 SSH 主机
@@ -128,12 +128,11 @@
 
 主机列表默认操作：
 
-- `Enter` / 双击：打开终端。
-- 点击顶部 `SFTP` tab，或按 `2` / `Tab`：只打开 SFTP 工作区，不自动连接主机。
+- `Enter`：打开终端。
+- 按 `2` / `Tab`：只打开 SFTP 工作区，不自动连接主机。
 - 左右两侧分别选择 Local 或 SSH 主机；选择远端后才建立连接。
 - 已有 SFTP 端点时，切换顶部 `SFTP` tab 会回到现有工作区；`o` 可重新选择当前侧端点。
 - 顶部 `Transfers` tab：全局传输队列，可从任意 tab 进入。
-- P1 增加主机操作菜单，兼容纯鼠标用户。
 
 ### 2.3 顶部 Tab Bar 与全局导航
 
@@ -151,11 +150,10 @@
   - `Transfers`：全局传输队列。
 - SFTP tab 标题保持 `SFTP`；顶部状态/底部状态显示左右端点，例如 `Local ↔ dev-a`。
 - `Transfers` 有活动任务时显示数量徽标，例如 `Transfers (2)`。
-- 当前 tab 使用高亮/下划线；非活动 tab 保持可点击。
+- 当前 tab 使用高亮/下划线。
 
 #### FR-NAV-02 切换与进入
 
-- 鼠标点击 tab。
 - `Tab` / `Shift+Tab`：下一个/上一个顶部 tab。
 - `Ctrl+Tab` / `Ctrl+Shift+Tab`：同上的别名（参考 opencode-cli）。
 - `1` / `2` / `3`：直接切换到 `Hosts` / `SFTP` / `Transfers`；在输入框或弹窗中数字键仍按输入处理。
@@ -249,13 +247,6 @@
 | `w` | 查看解析警告 |
 | `q` / `Ctrl+C` | 退出 |
 
-鼠标：
-
-- 单击选中。
-- 双击（400ms 内同一行）连接终端。
-- 滚轮滚动。
-- 配置 `mouse=false` 或 `--no-mouse` 可关闭，避免 tmux/终端鼠标捕获问题。
-
 #### FR-T-05 终端连接
 
 - 使用系统 `ssh`，通过 `tea.ExecProcess` 释放终端并把 stdin/stdout/stderr 交给 ssh。
@@ -313,7 +304,6 @@
 - `←/→` 或 `Ctrl+O` 切换左右侧；`Tab` / `Shift+Tab` 用于顶部 tab 切换。
 - 在端点选择器中：`↑/↓` 选择、`Enter` 连接；`o` 重新选择当前侧端点。
 - `Enter` 进入目录，`Backspace` 返回上级。
-- 鼠标：单击选中，双击目录/端点进入，滚轮滚动。
 - 切换目录清空当前选择，避免误传。
 
 #### FR-S-04 复制传输
@@ -454,7 +444,6 @@
 
 | 按键 | 行为 |
 |---|---|
-| 鼠标点击 tab | 切换一级页面 |
 | `Tab` / `Shift+Tab` | 下一个/上一个顶部 tab |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | 下一个/上一个 tab（别名） |
 | `1` / `2` / `3` | 直接切换到 Hosts / SFTP / Transfers（输入框/弹窗内除外） |
@@ -524,7 +513,7 @@
 | 5 | 搜索 `dev-a` | 列表只剩匹配项，选中项不越界 |
 | 6 | 按 `a` | 隐藏项立即出现/收起，无需重载 |
 | 7 | 终端连接后远程 `exit` | TUI 恢复，显示退出码，可继续连接 |
-| 8 | 连续 10 次终端连接/断开 | 终端无花屏、无鼠标状态残留 |
+| 8 | 连续 10 次终端连接/断开 | 终端正常恢复，快捷键仍可用 |
 | 9 | 100 台主机启动 | < 200ms，无网络探测 |
 | 10 | `--list --json` | 输出主机、隐藏原因和 unsupported 原因，便于脚本和排障 |
 | 11 | SFTP 复制 100MB 文件 | 进度、速度、完成状态正常；远端 size 一致 |
@@ -539,7 +528,7 @@
 | 20 | 文件名含 ANSI 转义 | 显示被清理，不污染终端 |
 | 21 | SFTP 窄终端 | 自动切单栏，不出现布局错乱 |
 | 22 | 退出程序 | SFTP 子进程、master、socket、临时文件全部清理 |
-| 23 | 点击顶部 SFTP tab | 只打开左右端点选择器；不建立任何连接 |
+| 23 | 按 `2` 进入 SFTP | 只打开左右端点选择器；不建立任何连接 |
 | 24 | 切换 Hosts / SFTP / Transfers | 会话不重连、不丢失；当前 tab 高亮正确 |
 | 25 | 两侧已连接，复制时切到 Hosts | 传输继续，Transfers tab 显示活动数量徽标 |
 | 26 | 在 SFTP tab 按 `q` | 回到 Hosts，两侧端点和传输保留在后台 |
@@ -607,7 +596,7 @@
 | 层 | 选择 | 说明 |
 |---|---|---|
 | 语言 | Go 1.26 | 当前环境已安装；单二进制；并发模型适合传输 |
-| TUI | Bubble Tea v2 + Lip Gloss | 键盘/鼠标/resize/alt-screen 成熟；`tea.ExecProcess` 支持终端接管 |
+| TUI | Bubble Tea v2 + Lip Gloss | 键盘/resize/alt-screen 成熟；`tea.ExecProcess` 支持终端接管 |
 | 组件 | Bubbles textinput 等 | 只按需使用，文件列表自绘以支持双栏 |
 | 应用配置 | TOML + `pelletier/go-toml/v2` | 可读、易扩展 |
 | SSH 认证/传输 | 系统 OpenSSH | 复用 config、agent、2FA、host key；`ProxyJump` 原生支持 |
@@ -1007,9 +996,10 @@ type FS interface {
 #### 3.9.4 文件写入
 
 - 下载：目标目录创建临时文件 → 写入 → 校验大小 → rename 覆盖目标。
-- 上传：远端目标目录创建临时文件 → 写入 → `PosixRename`（不支持则回退）→ 覆盖目标。
-- 取消/失败：关闭句柄，删除临时文件；已有目标文件不受影响。
-- 这样即使传输中断，也不会留下“半个正式文件”。
+- 上传时先校验临时文件，再用 `PosixRename` 替换目标。若服务端仅支持普通 rename 且替换失败，保留原文件并报错。
+- 配置 `atomic=false` 时仅新文件允许独占创建后直接写入，覆盖已有文件仍使用临时文件。
+- 取消或失败时关闭句柄，清理本次创建的文件。若远端连接已中断，临时文件可能需要手动清理。
+- 默认原子写入只在校验通过后发布正式文件。关闭原子写入后，新文件在传输期间可能只包含部分数据。
 
 #### 3.9.5 大文件与内存
 
@@ -1049,7 +1039,6 @@ AppModel / TabBar
 - 退出时统一 `context.Cancel`、等待 worker、关闭 sftp client、关闭 ssh 子进程、`-O exit`、删除 socket 目录。
 - 文件名显示前清理控制字符；实际路径不受影响。
 - 模态框优先级明确：确认框 > 冲突框 > 输入框 > 普通按键。
-- 鼠标命中区域在 `View` 布局时计算，窗口 resize 后重新计算；顶部 tab 优先级高于内容区点击。
 - P1 多 SFTP 会话时，tab 列表从 `Tab` 固定项扩展为动态会话 tab，传输服务仍保持全局。
 
 ### 3.11 应用配置
@@ -1060,8 +1049,6 @@ AppModel / TabBar
 ssh_config = "~/.ssh/config"
 ssh_binary = "ssh"
 sort = "config"                    # config | alpha
-mouse = true
-connect_on_single_click = false    # 默认双击连接
 return_after_connect = true
 extra_args = []                    # 例如 ["-o", "ServerAliveInterval=30"]
 
@@ -1100,7 +1087,6 @@ sshtui --ssh-config ~/.ssh/config
 sshtui --config ~/.config/sshtui/config.toml
 sshtui --list                # 输出解析结果，调试用
 sshtui --list --json         # 含 hiddenBy、unsupported、warning，便于脚本
-sshtui --no-mouse
 sshtui --version
 sshtui --sftp <alias>        # 直接打开该主机的 SFTP tab（P1）
 ```
@@ -1159,7 +1145,7 @@ sshtui --sftp <alias>        # 直接打开该主机的 SFTP tab（P1）
 - 路径映射：本地/远程路径拼接、相对路径、目录结构。
 - 传输引擎：内存 FS、预扫描、冲突策略、临时文件清理、取消、失败继续、大小校验。
 - UI model：导航、搜索、切换隐藏、窗口 resize、模态框优先级。
-- 顶部 Tab：鼠标点击、`Tab`/`Shift+Tab`（`Ctrl+Tab` 别名）、`1/2/3` 直选、后台端点保留、传输徽标、`Ctrl+W` 关闭确认。
+- 顶部 Tab：`Tab`/`Shift+Tab`（`Ctrl+Tab` 别名）、`1/2/3` 直选、后台端点保留、传输徽标、`Ctrl+W` 关闭确认。
 - 文件名清理：ANSI、控制字符、Unicode。
 
 #### 集成测试
@@ -1192,7 +1178,7 @@ go vet ./...
 - 版本注入：`-ldflags "-s -w -X main.version=..."`。
 - 交叉编译：macOS/Linux，amd64/arm64。
 - 分发：`go install`，后续可做 Homebrew tap。
-- Windows：P2，需处理本地路径分隔符、OpenSSH 路径、终端鼠标差异。
+- Windows：P2，需处理本地路径分隔符、OpenSSH 路径、终端按键差异。
 
 ### 3.18 里程碑
 
@@ -1213,9 +1199,8 @@ P0 已完成；后续进入 P1（删除/重命名、暂停/重试/续传、符�
 | 首次 SFTP 认证需要切回原生 ssh | 界面短暂离开 TUI | 免密/agent 走快速路径；只有需要交互时才 handover，并明确提示 |
 | ControlMaster 残留 socket/进程 | 后台连接泄漏 | 每进程独立临时目录、退出 `-O exit`、`ControlPersist` 兜底、启动清理 |
 | 大目录/大文件导致卡顿 | 界面无响应 | 异步扫描、流式复制、虚拟化渲染、限制并发、可取消 |
-| 远端 rename 不支持原子覆盖 | 覆盖过程有窗口期 | 优先 `PosixRename`，不支持时回退并提示 |
+| 远端不支持原子覆盖 | 已有文件可能无法替换 | 优先使用 `PosixRename`，仅支持普通 rename 时若替换失败，保留原文件并报错 |
 | ProxyCommand 主机被排除 | 用户找不到该主机 | 明确 warning；`--list` 显示 unsupported 原因；文档标注非目标 |
-| tmux/终端鼠标异常 | 点击不可用 | 键盘优先；`mouse=false`/`--no-mouse` 兜底 |
 | 切换 tab 后后台会话/传输状态复杂 | 资源泄漏、进度不同步 | 会话归应用级 service 管理；传输快照；tab 切换不重建；退出统一清理 |
 | 主机列表隐私 | 屏幕暴露主机名 | 不发送遥测；日志默认关闭；用户可自行控制屏幕 |
 
@@ -1227,13 +1212,13 @@ P0 已完成；后续进入 P1（删除/重命名、暂停/重试/续传、符�
 
 1. **技术栈**：Go + Bubble Tea v2。
 2. **终端断开后行为**：回到 Hosts；可配置为直接退出。
-3. **点击行为**：单击选中、双击连接终端；可配置单击直接连接。
+3. **操作方式**：全程键盘操作，方向键选中主机，Enter 连接终端。
 4. **SFTP 入口**：顶部 Tab Bar；不使用主机列表的 `s` 快捷键。
 5. **SFTP 端点**：P0 一个 SFTP 工作区，左右各一个端点（Local 或 SSH 主机）；P1 支持更多独立会话 tab。
 6. **SFTP 认证方案**：OpenSSH ControlMaster + `pkg/sftp` 管道。
 7. **SFTP P0 范围**：递归目录、多选、队列、冲突处理、新建目录；**不做删除/重命名**。
 8. **ProxyCommand**：不支持；含有效 `ProxyCommand` 的主机不进入可连接列表。
-9. **拖拽**：接受不支持 Finder 直接拖拽；使用双栏 + 快捷键/鼠标。
+9. **拖拽**：接受不支持 Finder 直接拖拽；使用双栏 + 快捷键。
 10. **项目名**：暂定 `sshtui`。
 
 待确认：
@@ -1283,7 +1268,7 @@ client, err := sftp.NewClientPipe(stdout, stdin)
 
 ## 6. 非目标
 
-- 内嵌终端模拟器（需要完整 VT100/xterm、resize、scrollback、鼠标协议）。
+- 内嵌终端模拟器（需要完整 VT100/xterm、resize、scrollback）。
 - 密码保险库、密钥管理、自动生成密钥。
 - 云端同步、团队共享。
 - 修改 `~/.ssh/config` 的可视化编辑器（P1 仅打开 `$EDITOR`）。

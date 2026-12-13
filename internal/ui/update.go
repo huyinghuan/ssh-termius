@@ -2,7 +2,6 @@ package ui
 
 import (
 	"strings"
-	"time"
 
 	tea "charm.land/bubbletea/v2"
 )
@@ -61,41 +60,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case tea.MouseClickMsg:
-		if !m.mouse {
-			return m, nil
-		}
-		return m.handleMouseClick(msg)
-
-	case tea.MouseWheelMsg:
-		if !m.mouse {
-			return m, nil
-		}
-		if m.quitConfirm {
-			return m, nil
-		}
-		if m.showWarnings {
-			mouse := msg.Mouse()
-			switch mouse.Button {
-			case tea.MouseWheelUp:
-				m.scrollWarnings(-3)
-			case tea.MouseWheelDown:
-				m.scrollWarnings(3)
-			}
-			return m, nil
-		}
-		if m.activeTab != tabHosts {
-			return m.handleSFTPMouseWheel(msg)
-		}
-		mouse := msg.Mouse()
-		switch mouse.Button {
-		case tea.MouseWheelUp:
-			m.moveVertical(-1)
-		case tea.MouseWheelDown:
-			m.moveVertical(1)
-		}
-		return m, nil
-
 	case sideReadyMsg, sideAuthDoneMsg, sideFailMsg,
 		paneLoadedMsg, pathResolvedMsg, sftpActionResultMsg, transferPlanMsg, transferTickMsg:
 		return m.handleSFTPMsg(msg)
@@ -104,77 +68,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleKey(msg)
 	}
 
-	return m, nil
-}
-
-func (m Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
-	mouse := msg.Mouse()
-	if mouse.Button != tea.MouseLeft {
-		return m, nil
-	}
-	if m.hasBlockingModal() {
-		return m, nil
-	}
-
-	// Top tab bar is always on the first line.
-	if mouse.Y == 0 {
-		for _, hit := range m.tabRects() {
-			if mouse.X >= hit.x0 && mouse.X <= hit.x1 {
-				cmd := m.activateTab(hit.tab)
-				return m, cmd
-			}
-		}
-		return m, nil
-	}
-
-	if m.activeTab == tabSFTP {
-		return m.handleSFTPMouseClick(msg)
-	}
-	if m.activeTab == tabTransfers {
-		return m.handleTransfersMouseClick(msg)
-	}
-
-	if mouse.Y == 2 {
-		m.searchFocused = true
-		return m, nil
-	}
-
-	if mouse.Y < listTop || mouse.Y >= listTop+m.listHeight() {
-		return m, nil
-	}
-	layout := m.buildHostLayout()
-	for _, pos := range layout.cards {
-		screenY := listTop + pos.y - m.offset
-		if mouse.Y < screenY || mouse.Y >= screenY+hostCardHeight {
-			continue
-		}
-		if mouse.X < pos.x || mouse.X >= pos.x+pos.width {
-			continue
-		}
-		entry := m.visible[pos.index]
-		now := time.Now()
-		doubleClick := !m.lastClick.IsZero() &&
-			now.Sub(m.lastClick) < 400*time.Millisecond &&
-			m.lastClickName == entry.Alias
-
-		m.searchFocused = false
-		m.cursor = pos.index
-		m.ensureCursorVisible()
-		m.lastClick = now
-		m.lastClickName = entry.Alias
-
-		if m.cfg.ConnectOnSingleClick {
-			m.lastClick = time.Time{}
-			m.lastClickName = ""
-			return m, m.connect()
-		}
-		if doubleClick {
-			m.lastClick = time.Time{}
-			m.lastClickName = ""
-			return m, m.connect()
-		}
-		return m, nil
-	}
 	return m, nil
 }
 

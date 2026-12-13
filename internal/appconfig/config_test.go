@@ -3,6 +3,7 @@ package appconfig
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -12,8 +13,8 @@ func TestDefaults(t *testing.T) {
 	if cfg.SSHConfig != filepath.Join(home, ".ssh", "config") {
 		t.Errorf("ssh config = %q", cfg.SSHConfig)
 	}
-	if !cfg.Mouse || !cfg.ReturnAfterConnect {
-		t.Error("expected mouse and return-after-connect defaults")
+	if !cfg.ReturnAfterConnect {
+		t.Error("expected return-after-connect by default")
 	}
 	if !cfg.Filter.HideGitLike || !cfg.Filter.HideUserGit {
 		t.Error("expected git filter defaults")
@@ -31,7 +32,6 @@ func TestLoadOverrides(t *testing.T) {
 ssh_config = "~/custom/ssh_config"
 ssh_binary = "/usr/bin/ssh"
 sort = "alpha"
-mouse = false
 return_after_connect = false
 extra_args = ["-o", "ServerAliveInterval=15"]
 
@@ -57,7 +57,7 @@ transfer_workers = 99
 	if !cfg.SSHConfigExplicit {
 		t.Error("custom ssh_config should be explicit")
 	}
-	if cfg.Sort != "alpha" || cfg.Mouse || cfg.ReturnAfterConnect {
+	if cfg.Sort != "alpha" || cfg.ReturnAfterConnect {
 		t.Errorf("unexpected config: %#v", cfg)
 	}
 	if cfg.Filter.HideUserGit {
@@ -107,11 +107,11 @@ func TestValidationAndUnknownFields(t *testing.T) {
 	t.Setenv("HOME", home)
 
 	badUnknown := filepath.Join(home, "unknown.toml")
-	if err := os.WriteFile(badUnknown, []byte("bogus_key = true\n"), 0o600); err != nil {
+	if err := os.WriteFile(badUnknown, []byte("bogus_key = true\n[sftp]\nother = 42\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Load(badUnknown, ""); err == nil {
-		t.Error("expected error for unknown TOML field")
+	if _, err := Load(badUnknown, ""); err == nil || !strings.Contains(err.Error(), "bogus_key") || !strings.Contains(err.Error(), "sftp.other") {
+		t.Errorf("expected both unknown TOML keys in error, got %v", err)
 	}
 
 	badConflict := filepath.Join(home, "conflict.toml")

@@ -390,19 +390,7 @@ func (p *paneState) move(delta int) {
 }
 
 func (p *paneState) fixOffset() {
-	height := p.height
-	if height <= 0 {
-		height = 1
-	}
-	if p.cursor < p.offset {
-		p.offset = p.cursor
-	}
-	if p.cursor >= p.offset+height {
-		p.offset = p.cursor - height + 1
-	}
-	if p.offset < 0 {
-		p.offset = 0
-	}
+	p.offset = effectiveOffset(p.cursor, p.offset, len(p.visible), p.height)
 }
 
 func (p *paneState) toggleSelected() {
@@ -788,9 +776,8 @@ func (m *Model) beginTransferPlan() tea.Cmd {
 		return nil
 	}
 	if s.left.status != sideReady || s.right.status != sideReady {
-		return func() tea.Msg {
-			return sftpActionResultMsg{err: fmt.Errorf("choose and connect both sides first")}
-		}
+		m.toast = "choose and connect both sides first"
+		return nil
 	}
 	source := s.activeSide()
 	destSide := s.side(s.activePane.other())
@@ -801,9 +788,8 @@ func (m *Model) beginTransferPlan() tea.Cmd {
 	}
 	sources := sourcePane.transferSources()
 	if len(sources) == 0 {
-		return func() tea.Msg {
-			return sftpActionResultMsg{err: fmt.Errorf("no file selected")}
-		}
+		m.toast = "no file selected"
+		return nil
 	}
 	paths := make([]string, 0, len(sources))
 	for _, info := range sources {
@@ -817,6 +803,8 @@ func (m *Model) beginTransferPlan() tea.Cmd {
 	srcFS := sourcePane.fs
 	dstFS := destPane.fs
 	dstDir := destPane.path
+	s.scanning = true
+	m.toast = "scanning selection..."
 	s.scanGen++
 	gen := s.scanGen
 	return func() tea.Msg {
@@ -938,24 +926,7 @@ func (m *Model) closeSFTPSession(force bool) tea.Cmd {
 		return nil
 	}
 	return func() tea.Msg {
-		if oldTransfers != nil {
-			oldTransfers.CancelAll()
-		}
-		var wg sync.WaitGroup
-		for _, sess := range []*sftpsession.Session{leftSess, rightSess} {
-			if sess == nil {
-				continue
-			}
-			wg.Add(1)
-			go func(se *sftpsession.Session) {
-				defer wg.Done()
-				_ = se.Close()
-			}(sess)
-		}
-		wg.Wait()
-		if oldTransfers != nil {
-			oldTransfers.Close()
-		}
+		shutdownSFTP(oldTransfers, leftSess, rightSess)
 		if master != nil {
 			if leftAlias != "" {
 				_ = master.Close(leftAlias)
@@ -966,6 +937,30 @@ func (m *Model) closeSFTPSession(force bool) tea.Cmd {
 		}
 		return nil
 	}
+}
+
+// Let canceled workers remove their temporary files over a live connection.
+// A stuck SFTP request must not prevent closing the underlying pipes.
+func shutdownSFTP(transfers *transfer.Manager, sessions ...*sftpsession.Session) {
+	if transfers != nil {
+		done := make(chan struct{})
+		go func() {
+			transfers.Close()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+		}
+		defer func() { <-done }()
+	}
+	var wg sync.WaitGroup
+	for _, sess := range sessions {
+		if sess != nil {
+			wg.Go(func() { _ = sess.Close() })
+		}
+	}
+	wg.Wait()
 }
 
 func localStartPath(cfg string, home string) string {

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -31,7 +30,6 @@ type Model struct {
 	cfg      appconfig.Config
 	loader   sshconfig.Loader
 	launcher *launcher.Launcher
-	mouse    bool
 
 	width  int
 	height int
@@ -55,9 +53,6 @@ type Model struct {
 	toast       string
 	quitConfirm bool
 
-	lastClick     time.Time
-	lastClickName string
-
 	master *openssh.Manager
 	sftp   *sftpState
 }
@@ -79,7 +74,6 @@ func New(cfg appconfig.Config, loader sshconfig.Loader, l *launcher.Launcher, sh
 		cfg:        cfg,
 		loader:     loader,
 		launcher:   l,
-		mouse:      cfg.Mouse,
 		width:      80,
 		height:     24,
 		activeTab:  tabHosts,

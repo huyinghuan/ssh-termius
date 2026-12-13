@@ -458,7 +458,8 @@ func (p pipeRWC) Close() error {
 	return p.WriteCloser.Close()
 }
 
-func TestInProcessSFTPConcurrentPipeline(t *testing.T) {
+func newFileServer(t *testing.T) *vfs.Remote {
+	t.Helper()
 	c2sR, c2sW := io.Pipe()
 	s2cR, s2cW := io.Pipe()
 	srv, err := sftp.NewServer(pipeRWC{ReadCloser: c2sR, WriteCloser: s2cW})
@@ -474,15 +475,18 @@ func TestInProcessSFTPConcurrentPipeline(t *testing.T) {
 		_ = srv.Close()
 		t.Fatal(err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		_ = srv.Close()
 		_ = s2cR.Close()
 		_ = c2sW.Close()
 		_ = client.Close()
-	}()
+	})
+	return vfs.NewRemote(client)
+}
 
+func TestInProcessSFTPConcurrentPipeline(t *testing.T) {
 	localFS := vfs.NewLocal()
-	remoteFS := vfs.NewRemote(client)
+	remoteFS := newFileServer(t)
 
 	srcDir := t.TempDir()
 	remoteDir := t.TempDir()

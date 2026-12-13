@@ -13,22 +13,10 @@ import (
 	"sshtui/internal/host"
 )
 
-const listTop = 3
-
-type tabHit struct {
-	tab    tabKind
-	x0, x1 int
-}
-
 func (m Model) View() tea.View {
 	v := tea.NewView(m.render())
 	v.AltScreen = true
 	v.WindowTitle = "sshtui"
-	if m.mouse {
-		v.MouseMode = tea.MouseModeCellMotion
-	} else {
-		v.MouseMode = tea.MouseModeNone
-	}
 	return v
 }
 
@@ -82,21 +70,6 @@ func (m Model) renderTabBar(width int) string {
 		return fit(left, width)
 	}
 	return left + strings.Repeat(" ", gap) + statusStyle.Render(right)
-}
-
-func (m Model) tabRects() []tabHit {
-	x := lipgloss.Width(" sshtui ") + 1
-	var hits []tabHit
-	for i, title := range m.tabTitles() {
-		w := lipgloss.Width(title) + 2
-		hits = append(hits, tabHit{
-			tab: tabKind(i),
-			x0:  x,
-			x1:  x + w - 1,
-		})
-		x += w + 1
-	}
-	return hits
 }
 
 func (m Model) topStatus() string {

@@ -18,11 +18,9 @@ type Config struct {
 	SSHConfig string   `toml:"ssh_config"`
 	SSHBinary string   `toml:"ssh_binary"`
 	Sort      string   `toml:"sort"`
-	Mouse     bool     `toml:"mouse"`
 	ExtraArgs []string `toml:"extra_args"`
 
-	ConnectOnSingleClick bool `toml:"connect_on_single_click"`
-	ReturnAfterConnect   bool `toml:"return_after_connect"`
+	ReturnAfterConnect bool `toml:"return_after_connect"`
 
 	Filter FilterConfig `toml:"filter"`
 	SFTP   SFTPConfig   `toml:"sftp"`
@@ -42,8 +40,7 @@ type FilterConfig struct {
 	ForceHide   []string `toml:"force_hide"`
 }
 
-// SFTPConfig is reserved for the SFTP milestone. It is loaded now so the
-// configuration surface stays stable.
+// SFTPConfig controls the file browser, transfers and SSH session lifetime.
 type SFTPConfig struct {
 	Enabled         bool   `toml:"enabled"`
 	LocalStart      string `toml:"local_start"`
@@ -72,7 +69,6 @@ func Defaults(home string) Config {
 		SSHConfig:          sshConfig,
 		SSHBinary:          "ssh",
 		Sort:               "config",
-		Mouse:              true,
 		ReturnAfterConnect: true,
 		Filter: FilterConfig{
 			HideGitLike: true,
@@ -240,6 +236,13 @@ func readConfigFile(path string, cfg *Config) error {
 	dec := toml.NewDecoder(f)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(cfg); err != nil {
+		if unknown, ok := errors.AsType[*toml.StrictMissingError](err); ok {
+			keys := make([]string, len(unknown.Errors))
+			for i, field := range unknown.Errors {
+				keys[i] = fmt.Sprintf("%q", strings.Join(field.Key(), "."))
+			}
+			return fmt.Errorf("parse %s: unknown configuration keys: %s", path, strings.Join(keys, ", "))
+		}
 		return fmt.Errorf("parse %s: %w", path, err)
 	}
 	return nil

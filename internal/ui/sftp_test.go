@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -430,11 +431,85 @@ func TestTransfersScrollingAndBounds(t *testing.T) {
 	if !strings.Contains(out, "file-09.bin") {
 		t.Errorf("scrolled transfers view missing selected job:\n%s", out)
 	}
-	// Clicking footer line must not select an off-screen job.
-	prev := m.sftp.transferCursor
-	updated, _ := m.Update(tea.MouseClickMsg(tea.Mouse{X: 5, Y: m.height - 1, Button: tea.MouseLeft}))
-	m = updated.(Model)
-	if m.sftp.transferCursor != prev {
-		t.Fatalf("footer click changed transferCursor from %d to %d", prev, m.sftp.transferCursor)
+	m = press(m, tea.Key{Code: tea.KeyEnd})
+	m = press(m, tea.Key{Code: tea.KeyDown})
+	if m.sftp.transferCursor != 9 || m.sftp.transferOffset != 5 {
+		t.Fatalf("end: cursor=%d offset=%d", m.sftp.transferCursor, m.sftp.transferOffset)
+	}
+	m = press(m, tea.Key{Code: tea.KeyHome})
+	m = press(m, tea.Key{Code: tea.KeyUp})
+	if m.sftp.transferCursor != 0 || m.sftp.transferOffset != 0 {
+		t.Fatalf("home: cursor=%d offset=%d", m.sftp.transferCursor, m.sftp.transferOffset)
+	}
+}
+
+func TestSFTPCopyAfterEmptySelection(t *testing.T) {
+	m := testSFTPModel(t)
+	p := m.sftp.active()
+	p.filter = "nomatches"
+	p.rebuild(false)
+	next, cmd := m.Update(tea.KeyPressMsg(tea.Key{Code: 'c', Text: "c"}))
+	if cmd != nil {
+		next, _ = next.Update(cmd())
+	}
+	m = next.(Model)
+	if m.sftp.scanning || m.toast != "no file selected" {
+		t.Fatalf("empty selection: %q, scanning=%v", m.toast, m.sftp.scanning)
+	}
+	p.filter = ""
+	p.rebuild(false)
+	next, cmd = next.Update(tea.KeyPressMsg(tea.Key{Code: 'c', Text: "c"}))
+	if cmd == nil {
+		t.Errorf("retry rejected: %q, %d visible files", next.(Model).toast, len(p.visible))
+	}
+}
+
+func TestSFTPKeyboardAfterResize(t *testing.T) {
+	m := testSFTPModel(t)
+	p := m.sftp.active()
+	p.all = nil
+	for i := 0; i < 10; i++ {
+		p.all = append(p.all, vfs.FileInfo{Name: fmt.Sprintf("item-%02d", i), Path: fmt.Sprintf("/item-%02d", i)})
+	}
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 12})
+	m = next.(Model)
+	p.rebuild(false)
+	m = press(m, tea.Key{Code: tea.KeyEnd})
+	next, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 18})
+	m = next.(Model)
+	if p.offset != 0 || p.cursor != 9 {
+		t.Fatalf("after resize: offset=%d cursor=%d", p.offset, p.cursor)
+	}
+	m = press(m, tea.Key{Code: tea.KeyHome})
+	m = press(m, tea.Key{Code: tea.KeyDown})
+	if got := m.sftp.active().current().Name; got != "item-01" {
+		t.Fatalf("selected %q", got)
+	}
+}
+
+func TestSFTPAskPreservesFileCreatedAfterScan(t *testing.T) {
+	m := testSFTPModel(t)
+	defer m.Close()
+	scan := m.beginTransferPlan()
+	msg := scan().(transferPlanMsg)
+	if msg.err != nil || len(msg.plan.Conflicts) != 0 || len(msg.plan.Entries) != 1 {
+		t.Fatalf("expected one file with no conflicts: %#v", msg)
+	}
+	target := msg.plan.Entries[0].DstPath
+	if err := os.WriteFile(target, []byte("new arrival"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	next, _ := m.Update(msg)
+	m = next.(Model)
+	deadline := time.Now().Add(2 * time.Second)
+	for m.sftp.activeTransfers() > 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	m.sftp.updateJobs()
+	if len(m.sftp.jobs) != 1 || m.sftp.jobs[0].State != transfer.JobFailed {
+		t.Fatalf("expected unconfirmed overwrite to fail: %#v", m.sftp.jobs)
+	}
+	if data, err := os.ReadFile(target); err != nil || string(data) != "new arrival" {
+		t.Errorf("new file changed: %q, err=%v", data, err)
 	}
 }

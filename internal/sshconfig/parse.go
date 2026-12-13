@@ -400,6 +400,9 @@ func splitFields(value string) []string {
 	}
 	for _, r := range value {
 		if escaped {
+			if r != '\\' && r != '"' && r != '\'' {
+				b.WriteByte('\\')
+			}
 			b.WriteRune(r)
 			escaped = false
 			continue
@@ -418,33 +421,20 @@ func splitFields(value string) []string {
 		}
 		b.WriteRune(r)
 	}
+	if escaped {
+		b.WriteByte('\\')
+	}
 	flush()
 	return fields
 }
+
+// OpenSSH preserves backslashes before ordinary characters in quoted values.
+var quotedEscapes = strings.NewReplacer("\\\\", "\\", "\\\"", "\"", "\\'", "'")
 
 func unquote(value string) string {
 	value = strings.TrimSpace(value)
 	if len(value) < 2 || value[0] != '"' || value[len(value)-1] != '"' {
 		return value
 	}
-	inner := value[1 : len(value)-1]
-	var b strings.Builder
-	b.Grow(len(inner))
-	escaped := false
-	for _, r := range inner {
-		if escaped {
-			b.WriteRune(r)
-			escaped = false
-			continue
-		}
-		if r == '\\' {
-			escaped = true
-			continue
-		}
-		b.WriteRune(r)
-	}
-	if escaped {
-		b.WriteByte('\\')
-	}
-	return b.String()
+	return quotedEscapes.Replace(value[1 : len(value)-1])
 }

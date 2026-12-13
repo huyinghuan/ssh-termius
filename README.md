@@ -129,6 +129,8 @@ highlighted suggestion in the left picker.
 
 ## Keys
 
+The TUI uses keyboard controls only.
+
 ### Global
 
 | Key | Action |
@@ -136,7 +138,6 @@ highlighted suggestion in the left picker.
 | `Tab` / `Shift+Tab` | Next / previous top tab |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Alias for top-tab switching |
 | `1` / `2` / `3` | Hosts / SFTP / Transfers |
-| Mouse click | Switch tab |
 | `Ctrl+C` | Quit |
 
 ### Hosts
@@ -145,7 +146,7 @@ highlighted suggestion in the left picker.
 |---|---|
 | `←/→`, `h/l` | Move one card |
 | `↑/↓`, `j/k` | Move one card row |
-| `g/G` | Top / bottom |
+| `Home/End`, `g/G` | Top / bottom |
 | `PgUp/PgDn` | Page |
 | `/` | Search |
 | `Enter` | Connect terminal |
@@ -153,7 +154,6 @@ highlighted suggestion in the left picker.
 | `r` | Reload ssh config |
 | `w` | Show parse warnings |
 | `q` | Quit (confirms if SFTP is open) |
-| Double-click | Connect terminal |
 
 ### SFTP
 
@@ -161,7 +161,8 @@ highlighted suggestion in the left picker.
 |---|---|
 | `←/→` / `Ctrl+O` | Switch active side |
 | `↑/↓`, `j/k` | Move; in a host picker, choose a host |
-| `PgUp/PgDn`, `g/G` | Page / top / bottom |
+| `PgUp/PgDn` | Page |
+| `Home/End`, `g/G` | Top / bottom |
 | `Enter` | Choose endpoint / enter directory |
 | `Backspace` / `Ctrl+H` | Parent directory |
 | `Space` | Toggle selection |
@@ -184,7 +185,9 @@ highlighted suggestion in the left picker.
 
 | Key | Action |
 |---|---|
-| `↑/↓` | Select job |
+| `↑/↓`, `j/k` | Select job |
+| `PgUp/PgDn` | Page |
+| `Home/End`, `g/G` | Top / bottom |
 | `c` | Cancel selected job |
 | `C` | Cancel all jobs |
 | `1` / `q` / `Esc` | Back to Hosts |
@@ -203,8 +206,6 @@ Example:
 ssh_config = "~/.ssh/config"
 ssh_binary = "ssh"
 sort = "config"                    # config | alpha
-mouse = true
-connect_on_single_click = false
 return_after_connect = true
 extra_args = []                    # e.g. ["-o", "ServerAliveInterval=30"]
 
@@ -229,13 +230,18 @@ local_start = "cwd"                # cwd | home | absolute path | ~/path
 transfer_workers = 2               # 1-4
 conflict = "ask"                   # ask | overwrite | skip | rename
 show_hidden = false
-atomic = true                      # temporary file + rename
+atomic = true                      # false allows direct writes for new files
 control_persist = "10m"            # master crash fallback
 ```
 
 `force_show` / `force_hide` match the alias or hostname and support `*` / `?`.
 `conflict = "rename"` means automatic conflict resolution, not a manual rename
 command.
+
+Overwrites always use a temporary file, even with `atomic = false`. The
+transfer checks the file size before replacing the destination. If a server
+cannot replace an existing file with a single rename, the transfer fails
+and keeps the original. Choose auto-rename to save a separate copy.
 
 ## Architecture
 

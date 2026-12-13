@@ -14,10 +14,8 @@ type hostLine struct {
 }
 
 type hostCardPos struct {
-	index int
-	x     int
-	y     int
-	width int
+	x int
+	y int
 }
 
 type hostLayout struct {
@@ -72,10 +70,8 @@ func (m Model) buildHostLayout() hostLayout {
 			}
 			for col, index := range rowIndices {
 				layout.cards[index] = hostCardPos{
-					index: index,
-					x:     col * (cardW + 1),
-					y:     rowTop,
-					width: cardW,
+					x: col * (cardW + 1),
+					y: rowTop,
 				}
 			}
 		}

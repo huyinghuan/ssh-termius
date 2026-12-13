@@ -28,11 +28,11 @@ func captureStdout(t *testing.T, fn func() int) (int, string) {
 }
 
 func TestParseFlags(t *testing.T) {
-	opts, err := parseFlags([]string{"--json", "--all", "--no-mouse"})
+	opts, err := parseFlags([]string{"--json", "--all"})
 	if err != nil {
 		t.Fatalf("parseFlags: %v", err)
 	}
-	if !opts.json || !opts.list || !opts.all || !opts.noMouse {
+	if !opts.json || !opts.list || !opts.all {
 		t.Fatalf("unexpected opts: %#v", opts)
 	}
 	if _, err := parseFlags([]string{"extra-positional"}); err == nil {

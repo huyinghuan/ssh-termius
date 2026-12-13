@@ -25,6 +25,7 @@ type FS interface {
 	List(ctx context.Context, dir string) ([]FileInfo, error)
 	Lstat(ctx context.Context, path string) (FileInfo, error)
 	Open(ctx context.Context, path string) (io.ReadCloser, error)
+	// Create opens a new file exclusively. Existing paths are never truncated.
 	Create(ctx context.Context, path string, mode fs.FileMode) (io.WriteCloser, error)
 	Mkdir(ctx context.Context, path string, mode fs.FileMode) error
 	MkdirAll(ctx context.Context, path string, mode fs.FileMode) error

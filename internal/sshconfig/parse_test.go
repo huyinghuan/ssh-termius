@@ -396,3 +396,18 @@ func TestSymlinkIncludeCycleDetectedImmediately(t *testing.T) {
 		t.Fatalf("expected cycle warning, got %#v", result.Warnings)
 	}
 }
+
+func TestQuotedBackslash(t *testing.T) {
+	loader := testLoader(t, `Host demo
+    User "DOMAIN\alice"
+    IdentityFile "~/keys/team\name"
+`, nil)
+	result, err := loader.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := byAlias(t, result)["demo"]
+	if h.User != `DOMAIN\alice` || len(h.IdentityFiles) != 1 || h.IdentityFiles[0] != `~/keys/team\name` {
+		t.Errorf("literal backslashes changed: user=%q identity=%q", h.User, h.IdentityFiles)
+	}
+}

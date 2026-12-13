@@ -1,13 +1,8 @@
 package ui
 
 import (
-	"strconv"
-	"sync"
-	"time"
-
 	tea "charm.land/bubbletea/v2"
 
-	"sshtui/internal/sftpsession"
 	"sshtui/internal/transfer"
 	"sshtui/internal/vfs"
 )
@@ -157,9 +152,8 @@ func (m Model) handleSFTPMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 			s.showConflict = true
 			return m, nil
 		}
-		if policy == transfer.PolicyAsk {
-			policy = transfer.PolicyOverwrite
-		}
+		// A file may appear while a job waits in the queue. Keep ask so a
+		// new conflict cannot silently turn into an overwrite.
 		return m, m.startTransfer(policy)
 
 	case transferTickMsg:
@@ -495,14 +489,11 @@ func (m Model) handleSFTPKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+a":
 		p.selectAll()
 	case "c":
-		if s.left.status != sideReady || s.right.status != sideReady {
-			m.toast = "choose and connect both sides first"
-		} else if s.scanning {
+		if s.scanning {
 			m.toast = "already scanning selection..."
 		} else {
-			s.scanning = true
-			m.toast = "scanning selection..."
-			return m, m.beginTransferPlan()
+			cmd := m.beginTransferPlan()
+			return m, cmd
 		}
 	case "n":
 		s.mkdirInput = true
@@ -615,28 +606,9 @@ func (m Model) handleSFTPPaste(content string) (tea.Model, tea.Cmd) {
 
 func (m *Model) Close() {
 	if m.sftp != nil {
-		// Cancel transfers first, then tear down underlying SFTP sessions so
-		// any blocked network reads/writes unwind immediately before wg.Wait().
-		if m.sftp.transfers != nil {
-			m.sftp.transfers.CancelAll()
-		}
-		var wg sync.WaitGroup
-		for _, side := range []*sftpSide{&m.sftp.left, &m.sftp.right} {
-			if side.session == nil {
-				continue
-			}
-			wg.Add(1)
-			session := side.session
-			side.session = nil
-			go func(se *sftpsession.Session) {
-				defer wg.Done()
-				_ = se.Close()
-			}(session)
-		}
-		wg.Wait()
-		if m.sftp.transfers != nil {
-			m.sftp.transfers.Close()
-		}
+		s := m.sftp
+		shutdownSFTP(s.transfers, s.left.session, s.right.session)
+		s.left.session, s.right.session = nil, nil
 	}
 	if m.master != nil {
 		m.master.CloseAll()
@@ -680,182 +652,4 @@ func (m Model) transfersBodyHeight() int {
 		return 1
 	}
 	return h
-}
-
-func (m Model) sftpPaneRects() (leftRect, rightRect rect, listTop int, listHeight int) {
-	width := max(20, m.width)
-	height := max(8, m.height)
-	bodyHeight := m.sftpPaneBodyHeight(height)
-	listTop = 5
-	listHeight = bodyHeight
-	if m.sftpDual(width) {
-		leftW := (width - 1) / 2
-		leftRect = rect{x0: 0, x1: leftW - 1}
-		rightRect = rect{x0: leftW + 1, x1: width - 1}
-	} else {
-		leftRect = rect{x0: 0, x1: width - 1}
-		rightRect = leftRect
-	}
-	return
-}
-
-type rect struct {
-	x0, x1 int
-}
-
-func (m Model) handleSFTPMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
-	s := m.sftp
-	if s == nil || s.notice != "" || !m.cfg.SFTP.Enabled || s.hasModal() {
-		return m, nil
-	}
-	mouse := msg.Mouse()
-	if mouse.Button != tea.MouseLeft {
-		return m, nil
-	}
-	leftRect, rightRect, listTop, listHeight := m.sftpPaneRects()
-	dual := m.sftpDual(max(20, m.width))
-	pane := s.activePane
-	if dual {
-		if mouse.X <= leftRect.x1 {
-			pane = paneLeft
-		} else if mouse.X >= rightRect.x0 {
-			pane = paneRight
-		} else {
-			// Clicked directly on the vertical divider.
-			return m, nil
-		}
-	}
-	if mouse.Y < 3 || mouse.Y >= listTop+listHeight {
-		return m, nil
-	}
-	if mouse.Y < listTop {
-		s.activePane = pane
-		return m, nil
-	}
-	s.activePane = pane
-	side := s.side(pane)
-	row := mouse.Y - listTop
-
-	if side.status == sideChoosing {
-		choices := m.sideChoices()
-		index := side.chooseOffset + row
-		if index < 0 || index >= len(choices) {
-			return m, nil
-		}
-		side.chooseCursor = index
-		side.fixChooseOffset(listHeight)
-		name := "sftp-choice:" + strconv.Itoa(int(pane)) + ":" + choices[index].Label
-		now := time.Now()
-		double := !m.lastClick.IsZero() && now.Sub(m.lastClick) < 400*time.Millisecond && m.lastClickName == name
-		m.lastClick = now
-		m.lastClickName = name
-		if double {
-			m.lastClick = time.Time{}
-			m.lastClickName = ""
-			return m, m.chooseSide(pane, choices[index])
-		}
-		return m, nil
-	}
-
-	if side.status != sideReady {
-		return m, nil
-	}
-	p := s.pane(pane)
-	index := p.offset + row
-	if index < 0 || index >= len(p.visible) {
-		return m, nil
-	}
-	cur := p.visible[index]
-	now := time.Now()
-	name := "sftp:" + cur.Path
-	doubleClick := !m.lastClick.IsZero() &&
-		now.Sub(m.lastClick) < 400*time.Millisecond &&
-		m.lastClickName == name
-	p.cursor = index
-	p.fixOffset()
-	m.lastClick = now
-	m.lastClickName = name
-	if doubleClick && cur.IsDir && !cur.IsSymlink {
-		m.lastClick = time.Time{}
-		m.lastClickName = ""
-		return m, m.navigatePane(pane, cur.Path)
-	}
-	return m, nil
-}
-
-func (m Model) handleSFTPMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
-	s := m.sftp
-	if s == nil {
-		return m, nil
-	}
-	mouse := msg.Mouse()
-	if m.activeTab == tabTransfers {
-		if len(s.jobs) == 0 {
-			return m, nil
-		}
-		switch mouse.Button {
-		case tea.MouseWheelUp:
-			s.transferCursor = max(0, s.transferCursor-3)
-		case tea.MouseWheelDown:
-			s.transferCursor = min(len(s.jobs)-1, s.transferCursor+3)
-		}
-		s.fixTransferOffset(m.transfersBodyHeight())
-		return m, nil
-	}
-	if s.notice != "" || !m.cfg.SFTP.Enabled || s.hasModal() {
-		return m, nil
-	}
-	pane := s.activePane
-	if m.sftpDual(max(20, m.width)) {
-		leftRect, rightRect, _, _ := m.sftpPaneRects()
-		if mouse.X <= leftRect.x1 {
-			pane = paneLeft
-		} else if mouse.X >= rightRect.x0 {
-			pane = paneRight
-		}
-		s.activePane = pane
-	}
-	side := s.side(pane)
-	if side.status == sideChoosing {
-		choices := len(m.sideChoices())
-		switch mouse.Button {
-		case tea.MouseWheelUp:
-			side.chooseCursor -= 3
-		case tea.MouseWheelDown:
-			side.chooseCursor += 3
-		}
-		side.chooseCursor = clamp(side.chooseCursor, 0, max(0, choices-1))
-		side.fixChooseOffset(m.sftpPaneBodyHeight(m.height))
-		return m, nil
-	}
-	if side.status != sideReady {
-		return m, nil
-	}
-	p := &side.pane
-	switch mouse.Button {
-	case tea.MouseWheelUp:
-		p.move(-3)
-	case tea.MouseWheelDown:
-		p.move(3)
-	}
-	return m, nil
-}
-
-func (m Model) handleTransfersMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
-	s := m.sftp
-	if s == nil || len(s.jobs) == 0 {
-		return m, nil
-	}
-	mouse := msg.Mouse()
-	bodyH := m.transfersBodyHeight()
-	if mouse.Button != tea.MouseLeft || mouse.Y < 5 || mouse.Y >= 5+bodyH {
-		return m, nil
-	}
-	index := s.transferOffset + int(mouse.Y) - 5
-	if index < 0 || index >= len(s.jobs) {
-		return m, nil
-	}
-	s.transferCursor = index
-	s.fixTransferOffset(bodyH)
-	return m, nil
 }

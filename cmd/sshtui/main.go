@@ -27,7 +27,6 @@ type options struct {
 	all        bool
 	list       bool
 	json       bool
-	noMouse    bool
 	version    bool
 }
 
@@ -53,9 +52,6 @@ func run(args []string) int {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sshtui:", err)
 		return 1
-	}
-	if opts.noMouse {
-		cfg.Mouse = false
 	}
 
 	loader := sshconfig.Loader{
@@ -127,7 +123,6 @@ Examples:
 	fs.BoolVar(&opts.all, "all", false, "start with git-like hosts expanded")
 	fs.BoolVar(&opts.list, "list", false, "print parsed hosts and exit")
 	fs.BoolVar(&opts.json, "json", false, "print parsed hosts as JSON (implies --list)")
-	fs.BoolVar(&opts.noMouse, "no-mouse", false, "disable mouse handling")
 	fs.BoolVar(&opts.version, "version", false, "print version and exit")
 
 	if err := fs.Parse(args); err != nil {

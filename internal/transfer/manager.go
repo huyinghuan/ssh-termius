@@ -192,62 +192,18 @@ func (m *Manager) runJob(j *job) {
 			skippedDirs[entry.RelPath] = true
 			continue
 		}
-		mappedRel := applyDirRenames(entry.RelPath, dirRenames)
-		dstPath := plan.DstFS.Join(plan.DstDir, mappedRel)
-
-		info, statErr := plan.DstFS.Lstat(j.ctx, dstPath)
-		if statErr == nil {
-			if info.IsDir {
-				continue
-			}
-			switch j.policy {
-			case PolicySkip:
-				skippedDirs[entry.RelPath] = true
-				continue
-			case PolicyRename:
-				renamed, err := j.uniqueDestination(j.ctx, plan.DstFS, dstPath)
-				if err != nil {
-					if j.ctx.Err() != nil {
-						m.finishJob(j, JobCanceled, "")
-						return
-					}
-					m.setJobError(j, fmt.Sprintf("mkdir %s: %v", dstPath, err))
-					continue
-				}
-				newBase := plan.DstFS.Base(renamed)
-				parentRel := path.Dir(mappedRel)
-				if parentRel == "." {
-					dirRenames[entry.RelPath] = newBase
-				} else {
-					dirRenames[entry.RelPath] = path.Join(parentRel, newBase)
-				}
-				dstPath = renamed
-			case PolicyOverwrite:
-				m.setJobError(j, fmt.Sprintf("mkdir %s: destination exists as a non-directory", dstPath))
-				continue
-			case PolicyAsk:
-				m.setJobError(j, fmt.Sprintf("mkdir %s: destination exists and conflict policy is ask", dstPath))
-				continue
-			}
-		} else if !errors.Is(statErr, os.ErrNotExist) {
+		skip, err := j.prepareDirectory(entry, dirRenames)
+		if err != nil {
 			if j.ctx.Err() != nil {
 				m.finishJob(j, JobCanceled, "")
 				return
 			}
-			m.setJobError(j, fmt.Sprintf("stat %s: %v", dstPath, statErr))
-			continue
+			m.setJobError(j, fmt.Sprintf("mkdir %s: %v", entry.RelPath, err))
 		}
-
-		mode := entry.Mode
-		if mode == 0 {
-			mode = 0o755
-		}
-		if err := plan.DstFS.MkdirAll(j.ctx, dstPath, mode.Perm()); err != nil {
-			if j.ctx.Err() != nil {
-				m.finishJob(j, JobCanceled, "")
-				return
-			}
-			m.setJobError(j, fmt.Sprintf("mkdir %s: %v", dstPath, err))
+		// Never let a failed parent (including a symlink) through to the
+		// file workers, even if the rest of the job can continue.
+		if skip || err != nil {
+			skippedDirs[entry.RelPath] = true
 		}
 	}
 
@@ -306,6 +262,32 @@ func (m *Manager) runJob(j *job) {
 	m.finishJob(j, JobDone, "")
 }
 
+func (j *job) prepareDirectory(entry Entry, renames map[string]string) (skip bool, err error) {
+	dst := j.plan.DstFS
+	rel := applyDirRenames(entry.RelPath, renames)
+	target := dst.Join(j.plan.DstDir, rel)
+	info, err := dst.Lstat(j.ctx, target)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		// Create just this component. Its parent must already be ready.
+	case err != nil:
+		return false, err
+	case info.IsDir && !info.IsSymlink:
+		return false, nil
+	case j.policy == PolicySkip:
+		return true, nil
+	case j.policy == PolicyRename:
+		target, err = j.uniqueDestination(j.ctx, dst, target)
+		if err != nil {
+			return false, err
+		}
+		renames[entry.RelPath] = path.Join(path.Dir(rel), dst.Base(target))
+	default:
+		return false, errors.New("destination exists as a non-directory")
+	}
+	return false, dst.Mkdir(j.ctx, target, entry.Mode.Perm())
+}
+
 func hasSkippedAncestor(rel string, skippedDirs map[string]bool) bool {
 	if len(skippedDirs) == 0 {
 		return false
@@ -350,150 +332,170 @@ func (m *Manager) copyEntry(j *job, entry Entry) {
 	m.beginFile(j, entry.RelPath)
 	defer m.endFile(j, entry.RelPath)
 
-	dstPath, skip, err := j.resolveDestination(entry)
+	dst, err := j.resolveDestination(entry)
+	if err == nil {
+		if dst.skip || (sameFilesystem(j.plan.SrcFS, j.plan.DstFS) && cleanPOSIX(entry.SrcPath) == cleanPOSIX(dst.path)) {
+			j.skipped.Add(1)
+			j.doneFiles.Add(1)
+			j.skippedBytes.Add(entry.Size)
+			return
+		}
+		err = m.copyFile(j, entry, dst)
+	}
 	if err != nil {
-		if j.ctx.Err() != nil || errors.Is(err, context.Canceled) {
-			return
+		if j.ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+			m.recordFailure(j, entry, err)
 		}
-		m.recordFailure(j, entry, err)
 		return
 	}
-	if skip {
-		j.skipped.Add(1)
-		j.doneFiles.Add(1)
-		j.skippedBytes.Add(entry.Size)
-		return
-	}
+	j.doneFiles.Add(1)
+}
 
-	// Guard against overwriting a file with itself on the same filesystem.
-	if sameFilesystem(j.plan.SrcFS, j.plan.DstFS) && cleanPOSIX(entry.SrcPath) == cleanPOSIX(dstPath) {
-		j.skipped.Add(1)
-		j.doneFiles.Add(1)
-		j.skippedBytes.Add(entry.Size)
-		return
-	}
+type destination struct {
+	path    string
+	skip    bool
+	replace bool
+}
 
-	parent := j.plan.DstFS.Parent(dstPath)
-	if err := j.plan.DstFS.MkdirAll(j.ctx, parent, 0o755); err != nil {
-		if j.ctx.Err() != nil || errors.Is(err, context.Canceled) {
-			return
+func (j *job) resolveDestination(entry Entry) (destination, error) {
+	j.reserveMu.Lock()
+	defer j.reserveMu.Unlock()
+
+	dst := destination{path: entry.DstPath}
+	info, err := j.plan.DstFS.Lstat(j.ctx, dst.path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return destination{}, err
+	}
+	if err == nil && info.IsDir {
+		return destination{}, errors.New("destination is a directory")
+	}
+	if err == nil || j.reserved[dst.path] {
+		switch j.policy {
+		case PolicySkip:
+			return destination{skip: true}, nil
+		case PolicyRename:
+			dst.path, err = j.uniqueDestinationLocked(j.ctx, j.plan.DstFS, dst.path)
+			if err != nil {
+				return destination{}, err
+			}
+		case PolicyOverwrite:
+			dst.replace = true
+		default:
+			return destination{}, errors.New("destination exists and conflict policy is ask")
 		}
-		m.recordFailure(j, entry, err)
-		return
+	}
+	j.reserved[dst.path] = true
+	return dst, nil
+}
+
+func (m *Manager) copyFile(j *job, entry Entry, dst destination) error {
+	ctx, fs := j.ctx, j.plan.DstFS
+	// Independent sessions may refer to the same file. Never truncate an
+	// existing destination, even when new files are configured for direct I/O.
+	target := dst.path
+	if m.atomic || dst.replace {
+		target = tempPath(fs, fs.Parent(dst.path))
 	}
 
-	target := dstPath
-	if m.atomic {
-		target = tempPath(j.plan.DstFS, parent)
-	}
-
-	src, err := j.plan.SrcFS.Open(j.ctx, entry.SrcPath)
+	src, err := j.plan.SrcFS.Open(ctx, entry.SrcPath)
 	if err != nil {
-		if j.ctx.Err() != nil || errors.Is(err, context.Canceled) {
-			return
-		}
-		m.recordFailure(j, entry, err)
-		return
+		return err
 	}
-	defer src.Close()
-
 	mode := entry.Mode
 	if mode == 0 {
 		mode = 0o644
 	}
-	dst, err := j.plan.DstFS.Create(j.ctx, target, mode.Perm())
+	out, err := fs.Create(ctx, target, mode.Perm())
 	if err != nil {
-		if j.ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		_ = src.Close()
+		return err
+	}
+	// Create is exclusive, so cleanup only touches a file this job created.
+	committed := false
+	defer func() {
+		if committed {
 			return
 		}
-		m.recordFailure(j, entry, err)
-		return
+		cleanup := func() error { return fs.Remove(context.Background(), target) }
+		if fs.Kind() == "remote" {
+			// An unresponsive server may also block the remove request.
+			_ = m.awaitRemoteIO(ctx, cleanup)
+		} else {
+			_ = cleanup()
+		}
+	}()
+
+	stream := func() error { return j.streamAndClose(src, out, entry.Size) }
+	if j.plan.SrcFS.Kind() == "remote" || fs.Kind() == "remote" {
+		err = m.awaitRemoteIO(ctx, stream)
+	} else {
+		err = stream()
 	}
-
-	// Ensure context cancellation interrupts blocked network Read/Write calls.
-	stopSrc := context.AfterFunc(j.ctx, func() { _ = src.Close() })
-	defer stopSrc()
-	stopDst := context.AfterFunc(j.ctx, func() { _ = dst.Close() })
-	defer stopDst()
-
-	written, copyErr := copyWithProgress(j.ctx, dst, src, func(n int64) {
-		j.doneBytes.Add(n)
-	})
-	closeErr := dst.Close()
-	if copyErr != nil || closeErr != nil {
-		if m.atomic {
-			_ = j.plan.DstFS.Remove(context.Background(), target)
-		}
-		if j.ctx.Err() != nil || errors.Is(copyErr, context.Canceled) {
-			return
-		}
-		if copyErr == nil {
-			copyErr = closeErr
-		}
-		m.recordFailure(j, entry, copyErr)
-		return
+	if err != nil {
+		return err
 	}
-
-	if m.atomic {
-		if err := j.plan.DstFS.Rename(j.ctx, target, dstPath); err != nil {
-			_ = j.plan.DstFS.Remove(context.Background(), target)
-			if j.ctx.Err() != nil || errors.Is(err, context.Canceled) {
-				return
-			}
-			m.recordFailure(j, entry, err)
-			return
+	info, err := fs.Lstat(ctx, target)
+	if err != nil {
+		return err
+	}
+	if !info.Mode.IsRegular() || info.IsSymlink || info.Size != entry.Size {
+		return fmt.Errorf("destination verification failed: got %d bytes, expected %d", info.Size, entry.Size)
+	}
+	if target != dst.path {
+		if err := fs.Rename(ctx, target, dst.path); err != nil {
+			return err
 		}
 	}
-
-	if info, err := j.plan.DstFS.Lstat(j.ctx, dstPath); err != nil {
-		if j.ctx.Err() != nil || errors.Is(err, context.Canceled) {
-			return
-		}
-		m.recordFailure(j, entry, err)
-		return
-	} else if info.Size != written {
-		m.recordFailure(j, entry, fmt.Errorf("size mismatch: got %d, want %d", info.Size, written))
-		return
-	}
-
-	j.doneFiles.Add(1)
+	committed = true
+	return nil
 }
 
-func (j *job) resolveDestination(entry Entry) (dstPath string, skip bool, err error) {
-	j.reserveMu.Lock()
-	defer j.reserveMu.Unlock()
-
-	dstPath = entry.DstPath
-	info, statErr := j.plan.DstFS.Lstat(j.ctx, dstPath)
-	exists := statErr == nil
-	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-		return "", false, statErr
-	}
-	if exists && info.IsDir {
-		return "", false, errors.New("destination is a directory")
-	}
-
-	if exists || j.reserved[dstPath] {
-		switch j.policy {
-		case PolicySkip:
-			return "", true, nil
-		case PolicyRename:
-			renamed, err := j.uniqueDestinationLocked(j.ctx, j.plan.DstFS, dstPath)
-			if err != nil {
-				return "", false, err
-			}
-			j.reserved[renamed] = true
-			return renamed, false, nil
-		case PolicyOverwrite:
-			j.reserved[dstPath] = true
-			return dstPath, false, nil
-		case PolicyAsk:
-			return "", false, errors.New("destination exists and conflict policy is ask")
+// pkg/sftp holds a file mutex while waiting for replies. File.Close cannot
+// interrupt such a request. On cancellation, let the queue advance after a
+// grace period, but track the outstanding I/O until shutdown closes the pipes.
+// Only stream and cleanup operations may outlive a job, never the final rename.
+func (m *Manager) awaitRemoteIO(ctx context.Context, op func() error) error {
+	done := make(chan error, 1)
+	m.wg.Go(func() { done <- op() })
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		select {
+		case <-done:
+		case <-time.After(300 * time.Millisecond):
 		}
+		return ctx.Err()
 	}
+}
 
-	j.reserved[dstPath] = true
-	return dstPath, false, nil
+// This may unwind after finishJob releases the plan. Only use the owned
+// handles, immutable context and atomic progress counter here.
+func (j *job) streamAndClose(src io.ReadCloser, dst io.WriteCloser, expected int64) error {
+	ctx := j.ctx
+	closeSrc := sync.OnceFunc(func() { _ = src.Close() })
+	closeDst := sync.OnceValue(dst.Close)
+	stopSrc := context.AfterFunc(ctx, closeSrc)
+	stopDst := context.AfterFunc(ctx, func() { _ = closeDst() })
+	defer stopSrc()
+	defer stopDst()
+	defer closeSrc()
+	written, err := copyWithProgress(ctx, dst, src, func(n int64) {
+		if ctx.Err() == nil {
+			j.doneBytes.Add(n)
+		}
+	})
+	closeErr := closeDst()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if written != expected {
+		return fmt.Errorf("source size changed: copied %d bytes, expected %d", written, expected)
+	}
+	return ctx.Err()
 }
 
 func (j *job) uniqueDestination(ctx context.Context, fs vfs.FS, dst string) (string, error) {
@@ -723,6 +725,9 @@ func (p *progressReader) Read(b []byte) (int, error) {
 		return 0, err
 	}
 	n, err := p.r.Read(b)
+	if canceled := p.ctx.Err(); canceled != nil {
+		return 0, canceled
+	}
 	if n > 0 && p.progress != nil {
 		p.progress(int64(n))
 	}

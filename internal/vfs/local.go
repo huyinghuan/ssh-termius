@@ -64,7 +64,7 @@ func (l *Local) Create(ctx context.Context, path string, mode fs.FileMode) (io.W
 	if mode == 0 {
 		mode = 0o644
 	}
-	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode.Perm())
+	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode.Perm())
 }
 
 func (l *Local) Mkdir(ctx context.Context, path string, mode fs.FileMode) error {

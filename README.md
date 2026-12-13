@@ -34,8 +34,12 @@ with OpenSSH handling authentication and `pkg/sftp` handling file operations.
 `arm64` and `x64`. You need Node.js 18+ for the launcher and OpenSSH for
 connections. The installed command is `sshtui`.
 
-**Sign in once.** GitHub Packages requires authentication for npm downloads.
-Use a GitHub account with read access to the package and create a
+**Why sign in for a public package?** Anyone can view this package on GitHub.
+GitHub's npm registry [requires authentication even for public downloads](https://docs.github.com/en/packages/learn-github-packages/about-permissions-for-github-packages#visibility-and-access-permissions-for-packages).
+If npm already uses `https://npm.pkg.github.com` for `@huyinghuan` and has
+a valid token, skip to the install command.
+
+**First-time setup** — Create a GitHub
 [personal access token (classic)](https://github.com/settings/tokens)
 with `read:packages`. Enter your GitHub username and paste the token at the
 password prompt.
@@ -329,9 +333,8 @@ npm tests, builds all four binaries, and publishes one npm package to
 `https://npm.pkg.github.com`. It then installs that exact version from the
 registry and checks `sshtui --version` on Linux.
 
-GitHub Actions supplies `GITHUB_TOKEN` with `packages: write`. GitHub Packages
-defaults new npm packages to private visibility. Manage who can install the
-package in [Package settings](https://github.com/huyinghuan/ssh-termius/pkgs/npm/ssh-termius).
+GitHub Actions supplies `GITHUB_TOKEN` with `packages: write`. The package is
+public. Maintainers can review its [visibility settings](https://github.com/users/huyinghuan/packages/npm/ssh-termius/settings).
 
 For a new release, update `package.json`, `package-lock.json`, the default
 `VERSION` in `Makefile` and the fallback version in `cmd/sshtui/main.go`.

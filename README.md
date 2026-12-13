@@ -1,6 +1,6 @@
 # ssh-termius
 
-[GitHub Packages](https://github.com/huyinghuan/ssh-termius/pkgs/npm/ssh-termius) · [MIT license](LICENSE)
+[Latest release](https://github.com/huyinghuan/ssh-termius/releases/latest) · [GitHub Packages](https://github.com/huyinghuan/ssh-termius/pkgs/npm/ssh-termius) · [MIT license](LICENSE)
 
 A terminal SSH host picker and two-endpoint SFTP browser inspired by Termius.
 It reads your OpenSSH config, shows hosts as grouped cards, and hands the
@@ -27,6 +27,32 @@ with OpenSSH handling authentication and `pkg/sftp` handling file operations.
 - [License](#license)
 
 ## Install
+
+### Download a binary from GitHub Releases
+
+Choose your platform below or browse [all releases](https://github.com/huyinghuan/ssh-termius/releases).
+These downloads work without a GitHub account, Node.js or Go. You need OpenSSH
+to connect to hosts. Run `uname -m` to check your CPU architecture.
+
+| Platform | Apple Silicon / ARM64 (`arm64`, `aarch64`) | Intel / AMD (`x86_64`) |
+|---|---|---|
+| macOS | [sshtui-darwin-arm64](https://github.com/huyinghuan/ssh-termius/releases/latest/download/sshtui-darwin-arm64) | [sshtui-darwin-amd64](https://github.com/huyinghuan/ssh-termius/releases/latest/download/sshtui-darwin-amd64) |
+| Linux | [sshtui-linux-arm64](https://github.com/huyinghuan/ssh-termius/releases/latest/download/sshtui-linux-arm64) | [sshtui-linux-amd64](https://github.com/huyinghuan/ssh-termius/releases/latest/download/sshtui-linux-amd64) |
+
+Download [checksums.txt](https://github.com/huyinghuan/ssh-termius/releases/latest/download/checksums.txt)
+from the same release. In the download directory, set `file` to the binary
+you chose and verify its SHA-256 checksum before installing.
+
+```bash
+file=sshtui-darwin-arm64
+grep "  $file$" checksums.txt | shasum -a 256 -c - &&
+  mkdir -p "$HOME/.local/bin" &&
+  install -m 755 "$file" "$HOME/.local/bin/sshtui"
+"$HOME/.local/bin/sshtui" --version
+```
+
+On Linux, you can use `sha256sum -c -` in place of `shasum -a 256 -c -`.
+Add `$HOME/.local/bin` to your `PATH` to run `sshtui` from any directory.
 
 ### Install with npm from GitHub Packages
 
@@ -66,7 +92,7 @@ npx --package=@huyinghuan/ssh-termius sshtui
 ```
 
 To update, run `npm install -g @huyinghuan/ssh-termius@latest`.
-If you prefer to skip GitHub authentication, [build from source](#build-from-source).
+For an installation without GitHub authentication, [download a binary](#download-a-binary-from-github-releases).
 
 ### Build from source
 
@@ -328,13 +354,16 @@ dist/                 # generated binaries (ignored by git)
 ## Releasing
 
 Pushing a `v*` tag starts the [release workflow](.github/workflows/release.yml).
-The tag must match the version in `package.json`. The workflow runs the Go and
-npm tests, builds all four binaries, and publishes one npm package to
-`https://npm.pkg.github.com`. It then installs that exact version from the
-registry and checks `sshtui --version` on Linux.
+The tag must match the version in `package.json`. The workflow runs Go and npm
+tests and builds all four binaries once. Two jobs use the same archive.
 
-GitHub Actions supplies `GITHUB_TOKEN` with `packages: write`. The package is
-public. Maintainers can review its [visibility settings](https://github.com/users/huyinghuan/packages/npm/ssh-termius/settings).
+- **GitHub Releases** publishes the four standalone binaries and `checksums.txt`
+  with `contents: write`.
+- **GitHub Packages** publishes the npm archive with `packages: write`, installs
+  that version from the registry and checks `sshtui --version` on Linux.
+
+Both jobs use GitHub's built-in token. If one fails, rerun the failed job
+without republishing the successful one.
 
 For a new release, update `package.json`, `package-lock.json`, the default
 `VERSION` in `Makefile` and the fallback version in `cmd/sshtui/main.go`.
@@ -346,6 +375,10 @@ git tag -a "$tag" -m "$tag"
 git push origin main
 git push origin "$tag"
 ```
+
+If GitHub skips the tag event during a bulk push, open the
+[release workflow](https://github.com/huyinghuan/ssh-termius/actions/workflows/release.yml),
+choose **Run workflow** and select the unpublished version tag.
 
 ## Security
 

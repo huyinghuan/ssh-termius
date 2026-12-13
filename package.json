@@ -1,6 +1,6 @@
 {
   "name": "@huyinghuan/ssh-termius",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "A terminal SSH host picker and two-endpoint SFTP browser inspired by Termius.",
   "keywords": [
     "ssh",

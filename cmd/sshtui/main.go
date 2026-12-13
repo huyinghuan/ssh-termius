@@ -19,7 +19,7 @@ import (
 	"sshtui/internal/ui"
 )
 
-var version = "0.1.2"
+var version = "0.1.3"
 
 type options struct {
 	configPath string

@@ -1,16 +1,17 @@
-name: Publish npm package to GitHub Packages
+name: Release binaries and npm package
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
-  publish:
+  build:
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -29,8 +30,6 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-          registry-url: https://npm.pkg.github.com
-          scope: '@huyinghuan'
 
       - name: Verify tag matches package version
         run: |
@@ -50,11 +49,60 @@ jobs:
       - name: Build platform binaries
         run: npm run build:npm
 
-      - name: Inspect package
-        run: npm pack --dry-run --ignore-scripts
+      - name: Pack the tested binaries
+        run: npm pack --ignore-scripts
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: package
+          path: '*.tgz'
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: package
+
+      - name: Extract and checksum the binaries
+        run: |
+          tar -xzf ./*.tgz --strip-components=2 package/dist/sshtui-{darwin,linux}-{amd64,arm64}
+          sha256sum sshtui-{darwin,linux}-{amd64,arm64} > checksums.txt
+          test "$(./sshtui-linux-amd64 --version)" = "sshtui ${GITHUB_REF_NAME#v}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "$GITHUB_REF_NAME" --generate-notes \
+            sshtui-{darwin,linux}-{amd64,arm64} checksums.txt
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          name: package
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+          registry-url: https://npm.pkg.github.com
+          scope: '@huyinghuan'
 
       - name: Publish to GitHub Packages
-        run: npm publish --ignore-scripts
+        run: npm publish --ignore-scripts ./*.tgz
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

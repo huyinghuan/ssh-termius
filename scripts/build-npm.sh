@@ -8,7 +8,6 @@ if ! command -v go >/dev/null 2>&1; then
   exit 1
 fi
 
-VERSION="$(node -p "require('./package.json').version")"
 mkdir -p dist
 
 for target in \
@@ -23,7 +22,7 @@ do
   echo "building ${out}"
   CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
     go build -trimpath \
-    -ldflags "-s -w -X main.version=${VERSION}" \
+    -ldflags "-s -w" \
     -o "$out" ./cmd/sshtui
   chmod 755 "$out"
 done

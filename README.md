@@ -279,7 +279,7 @@ local_start = "cwd"                # cwd | home | absolute path | ~/path
 transfer_workers = 2               # 1-4
 conflict = "ask"                   # ask | overwrite | skip | rename
 show_hidden = false
-atomic = true                      # false allows direct writes for new files
+atomic = true                      # false allows direct writes to new local files
 control_persist = "10m"            # master crash fallback
 ```
 
@@ -287,10 +287,16 @@ control_persist = "10m"            # master crash fallback
 `conflict = "rename"` means automatic conflict resolution, not a manual rename
 command.
 
-Overwrites always use a temporary file, even with `atomic = false`. The
-transfer checks the file size before replacing the destination. If a server
+Uploads and overwrites always use a temporary file, even with `atomic = false`.
+The transfer checks the file type and size before renaming it. If a server
 cannot replace an existing file with a single rename, the transfer fails
 and keeps the original. Choose auto-rename to save a separate copy.
+
+Canceling a stalled transfer lets the queue advance after a short grace
+period. A rename already sent to the server may still complete. If a write
+to the same path is pending, wait for it to finish before retrying. Closing
+the SFTP session interrupts outstanding requests. A lost connection can
+leave a `.sshtui-*.part` file on the server.
 
 ## Architecture
 
@@ -354,20 +360,23 @@ dist/                 # generated binaries (ignored by git)
 ## Releasing
 
 Pushing a `v*` tag starts the [release workflow](.github/workflows/release.yml).
-The tag must match the version in `package.json`. The workflow runs Go and npm
-tests and builds all four binaries once. Two jobs use the same archive.
+The tag must match the version in `package.json` and `package-lock.json`.
+The workflow runs `go vet`, Go tests with the race detector and `npm test`,
+then builds all four binaries once. Two jobs use the same archive.
 
-- **GitHub Releases** publishes the four standalone binaries and `checksums.txt`
-  with `contents: write`.
-- **GitHub Packages** publishes the npm archive with `packages: write`, installs
-  that version from the registry and checks `sshtui --version` on Linux.
+- **GitHub Releases** uploads the four binaries and `checksums.txt` to a draft
+  with `contents: write`, then publishes it. A rerun resumes incomplete uploads
+  and refuses to replace published files with different contents.
+- **GitHub Packages** publishes the npm archive with `packages: write`.
+  A separate job with `packages: read` retries installation from the registry
+  and checks `sshtui --version` on Linux.
 
-Both jobs use GitHub's built-in token. If one fails, rerun the failed job
-without republishing the successful one.
+All jobs use GitHub's built-in token. Use **Re-run failed jobs** to retry
+just the failed steps of the release process.
 
-For a new release, update `package.json`, `package-lock.json`, the default
-`VERSION` in `Makefile` and the fallback version in `cmd/sshtui/main.go`.
-Commit the changes, then push the branch and matching tag.
+Go embeds the version from `package.json`. To prepare a patch release, run
+`npm version patch --no-git-tag-version` and commit both npm manifests.
+Then push the branch and matching tag.
 
 ```bash
 tag="v$(node -p "require('./package.json').version")"

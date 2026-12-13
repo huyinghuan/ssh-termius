@@ -1,5 +1,4 @@
-VERSION ?= 0.1.3
-LDFLAGS := -s -w -X main.version=$(VERSION)
+LDFLAGS := -s -w
 
 .PHONY: build test race vet run clean npm-build
 

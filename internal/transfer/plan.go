@@ -47,7 +47,9 @@ type Entry struct {
 	IsDir   bool
 }
 
-// Plan is a pre-scanned transfer.
+// Plan is a pre-scanned transfer. DstDir must already exist. Include every
+// source directory before its subdirectories. Workers process files in a
+// separate pass after the directory tree has been prepared.
 type Plan struct {
 	Direction Direction
 	Host      string
@@ -178,7 +180,7 @@ func addEntry(ctx context.Context, plan *Plan, dstFS vfs.FS, entry Entry, dstDir
 
 	if dstFS != nil {
 		if info, err := dstFS.Lstat(ctx, entry.DstPath); err == nil {
-			if entry.IsDir && info.IsDir {
+			if entry.IsDir && info.IsDir && !info.IsSymlink {
 				// Existing directories merge.
 			} else {
 				plan.Conflicts = append(plan.Conflicts, Conflict{

@@ -9,11 +9,21 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
-    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - name: Require a version tag
+        run: |
+          if [[ "$GITHUB_REF" != refs/tags/v?* ]]; then
+            echo "::error::Select a v* tag when running a release."
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@v6
         with:
@@ -31,17 +41,21 @@ jobs:
           node-version: 24
           package-manager-cache: false
 
-      - name: Verify tag matches package version
+      - name: Check tag and package versions
         run: |
-          tag_version="${GITHUB_REF_NAME#v}"
-          package_version="$(node -p "require('./package.json').version")"
-          if [ "$tag_version" != "$package_version" ]; then
-            echo "tag v$tag_version does not match package.json $package_version" >&2
-            exit 1
-          fi
+          node <<'NODE'
+          const assert = require('node:assert/strict');
+          const {version} = require('./package.json');
+          const lock = require('./package-lock.json');
+          assert.equal(process.env.GITHUB_REF_NAME, 'v' + version, 'tag and package.json differ');
+          assert.equal(lock.version, version, 'package-lock.json version mismatch');
+          assert.equal(lock.packages[''].version, version, 'root package lock version mismatch');
+          NODE
 
-      - name: Test Go
-        run: go test ./...
+      - name: Vet and test Go with the race detector
+        run: |
+          go vet ./...
+          go test -race ./...
 
       - name: Test npm launcher
         run: npm test
@@ -76,13 +90,47 @@ jobs:
           sha256sum sshtui-{darwin,linux}-{amd64,arm64} > checksums.txt
           test "$(./sshtui-linux-amd64 --version)" = "sshtui ${GITHUB_REF_NAME#v}"
 
-      - name: Publish GitHub Release
+      - name: Create or resume GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
         run: |
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --title "$GITHUB_REF_NAME" --generate-notes \
-            sshtui-{darwin,linux}-{amd64,arm64} checksums.txt
+          tag="$GITHUB_REF_NAME"
+          # The list endpoint includes drafts when the token has write access.
+          release="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -c --arg tag "$tag" '.[] | select(.tag_name == $tag)')"
+          if [[ -z "$release" ]]; then
+            gh release create "$tag" --draft --verify-tag --title "$tag" --generate-notes
+            release='{"draft":true,"assets":[]}'
+          fi
+          draft="$(jq -r '.draft' <<< "$release")"
+          missing=()
+          incomplete=()
+          for file in sshtui-{darwin,linux}-{amd64,arm64} checksums.txt; do
+            asset="$(jq -c --arg file "$file" '.assets[] | select(.name == $file)' <<< "$release")"
+            if [[ -z "$asset" ]]; then
+              missing+=("$file")
+            elif [[ "$draft" == true && "$(jq -r '.state' <<< "$asset")" == starter ]]; then
+              incomplete+=("$file")
+            else
+              digest="sha256:$(sha256sum "$file" | cut -d ' ' -f1)"
+              if ! jq -e --arg digest "$digest" '.state == "uploaded" and .digest == $digest' <<< "$asset" >/dev/null; then
+                echo "::error::Existing asset $file differs from this build. Refusing to overwrite it."
+                exit 1
+              fi
+            fi
+          done
+          # Check every existing asset before changing any part of the release.
+          if (( ${#missing[@]} )); then
+            gh release upload "$tag" "${missing[@]}"
+          fi
+          if (( ${#incomplete[@]} )); then
+            gh release upload "$tag" "${incomplete[@]}" --clobber
+          fi
+          if [[ "$draft" == true ]]; then
+            gh release edit "$tag" --draft=false
+          fi
 
   publish:
     needs: build
@@ -102,16 +150,50 @@ jobs:
           scope: '@huyinghuan'
 
       - name: Publish to GitHub Packages
-        run: npm publish --ignore-scripts ./*.tgz
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          spec="@huyinghuan/ssh-termius@${GITHUB_REF_NAME#v}"
+          if result="$(npm view "$spec" dist.integrity --json --prefer-online)"; then
+            integrity="sha512-$(openssl dgst -sha512 -binary ./*.tgz | openssl base64 -A)"
+            if [[ "$(jq -r . <<< "$result")" != "$integrity" ]]; then
+              echo "::error::$spec already exists with different contents."
+              exit 1
+            fi
+            echo "$spec has already been published."
+          elif jq -e '.error.code == "E404"' <<< "$result" >/dev/null; then
+            npm publish --ignore-scripts ./*.tgz
+          else
+            echo "::error::Could not check $spec in GitHub Packages."
+            exit 1
+          fi
+
+  smoke:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      packages: read
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+          registry-url: https://npm.pkg.github.com
+          scope: '@huyinghuan'
 
       - name: Install the published version from GitHub Packages
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          npm install --global --prefix "$RUNNER_TEMP/smoke" --ignore-scripts \
-            --no-audit --no-fund "@huyinghuan/ssh-termius@${GITHUB_REF_NAME#v}"
+          for delay in 0 5 15; do
+            sleep "$delay"
+            if npm install --global --prefix "$RUNNER_TEMP/smoke" --ignore-scripts \
+              --no-audit --no-fund "@huyinghuan/ssh-termius@${GITHUB_REF_NAME#v}"; then
+              exit 0
+            fi
+          done
+          exit 1
 
       - name: Check the installed launcher
         run: |

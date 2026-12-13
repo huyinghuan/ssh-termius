@@ -14,33 +14,22 @@ func (m Model) handleSFTPMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 		side := s.side(msg.side)
 		// Drop stale connection completions and close any orphaned session.
 		if msg.gen != side.connectGen || side.status != sideConnecting {
-			if msg.session != nil {
-				sess := msg.session
-				return m, func() tea.Msg { _ = sess.Close(); return nil }
-			}
+			s.closeResources(msg.session, nil, "")
 			return m, nil
 		}
 		if msg.err != nil {
-			var cleanup tea.Cmd
-			if msg.session != nil {
-				sess := msg.session
-				cleanup = func() tea.Msg { _ = sess.Close(); return nil }
-			}
+			s.closeResources(msg.session, nil, "")
 			side.status = sideError
 			side.err = msg.err.Error()
 			m.toast = msg.side.name() + " SFTP failed: " + msg.err.Error()
-			return m, cleanup
+			return m, nil
 		}
 		if msg.session == nil {
 			side.status = sideError
 			side.err = "empty SFTP session"
 			return m, nil
 		}
-		var cleanup tea.Cmd
-		if side.session != nil {
-			old := side.session
-			cleanup = func() tea.Msg { _ = old.Close(); return nil }
-		}
+		s.closeResources(side.session, nil, "")
 		side.status = sideReady
 		side.host = msg.host
 		side.session = msg.session
@@ -48,7 +37,7 @@ func (m Model) handleSFTPMsg(msg tea.Msg) (tea.Model, tea.Cmd) {
 		side.pane = newPane(vfs.NewRemote(msg.session.Client), msg.remoteHome)
 		side.pane.height = m.sftpPaneBodyHeight(m.height)
 		m.toast = "connected " + msg.side.name() + ": " + msg.host.Alias
-		return m, batchNonNil(cleanup, m.beginPaneLoad(msg.side, msg.remoteHome, false))
+		return m, m.beginPaneLoad(msg.side, msg.remoteHome, false)
 
 	case sideAuthDoneMsg:
 		s := m.ensureSFTPState()
@@ -609,6 +598,9 @@ func (m *Model) Close() {
 		s := m.sftp
 		shutdownSFTP(s.transfers, s.left.session, s.right.session)
 		s.left.session, s.right.session = nil, nil
+		if s.closing != nil {
+			<-s.closing
+		}
 	}
 	if m.master != nil {
 		m.master.CloseAll()

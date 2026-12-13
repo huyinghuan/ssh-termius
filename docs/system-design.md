@@ -989,17 +989,18 @@ type FS interface {
 - 队列服务是应用级的，不归属于某个 tab；切换 Hosts/SFTP/Transfers 不取消任务。
 - 默认 2 个并发文件；目录创建先于文件写入。
 - UI 每 100–200ms 拉取一次队列快照，避免大量进度消息压垮 Bubble Tea 事件循环。
-- 进度 = 已传输字节 / manifest 总字节；速度用滑动窗口/EWMA 计算。
+- 进度 = （已传输字节 + 主动跳过的字节）/ manifest 总字节。目录创建失败时，受阻子文件计入失败数。
 - 任务失败记录错误并继续；致命连接错误则终止剩余任务。
 - 默认支持取消单个/全部 Job；暂停、重试、续传放 P1。
+- 取消含远端操作的任务后，队列最多等待 300 ms。后台继续等待已发出的请求并清理临时文件。退出程序时也会等待此前由 `Ctrl+W` 启动的清理。
 
 #### 3.9.4 文件写入
 
 - 下载：目标目录创建临时文件 → 写入 → 校验大小 → rename 覆盖目标。
 - 上传时先校验临时文件，再用 `PosixRename` 替换目标。若服务端仅支持普通 rename 且替换失败，保留原文件并报错。
-- 配置 `atomic=false` 时仅新文件允许独占创建后直接写入，覆盖已有文件仍使用临时文件。
+- 配置 `atomic=false` 时仅本地新文件允许独占创建后直接写入。所有远端写入和覆盖操作始终使用临时文件。
 - 取消或失败时关闭句柄，清理本次创建的文件。若远端连接已中断，临时文件可能需要手动清理。
-- 默认原子写入只在校验通过后发布正式文件。关闭原子写入后，新文件在传输期间可能只包含部分数据。
+- 已发出的重命名请求可能在取消后生效。结果返回前，队列拒绝再次写入同一路径。
 
 #### 3.9.5 大文件与内存
 
@@ -1073,7 +1074,7 @@ local_start = "cwd"                # cwd | home | absolute path | ~/path
 transfer_workers = 2               # 1-4
 conflict = "ask"                   # ask | overwrite | skip | rename（自动解决冲突）
 show_hidden = false
-atomic = true                      # 临时文件 + rename
+atomic = true                      # 关闭后仅本地新文件可直接写入
 control_persist = "10m"            # master 崩溃兜底
 # follow_symlinks = false          # P1
 ```
@@ -1175,7 +1176,7 @@ go vet ./...
 ### 3.17 构建与分发
 
 - 单二进制：`go build ./cmd/sshtui`。
-- 版本注入：`-ldflags "-s -w -X main.version=..."`。
+- Go 构建时通过 `go:embed` 读取 `package.json` 中的版本。发布前检查 tag 和 `package-lock.json` 是否一致。
 - 交叉编译：macOS/Linux，amd64/arm64。
 - 分发：`go install`，后续可做 Homebrew tap。
 - Windows：P2，需处理本地路径分隔符、OpenSSH 路径、终端按键差异。

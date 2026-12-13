@@ -39,7 +39,17 @@ type Manager struct {
 	running   bool
 	seq       int
 	completed int
+	writing   map[writeTarget]*job
 	wg        sync.WaitGroup
+}
+
+type writeTarget struct {
+	kind string
+	path string
+}
+
+func (key writeTarget) pendingError() error {
+	return fmt.Errorf("write to %s still pending, retry after it finishes", key.path)
 }
 
 type job struct {
@@ -59,11 +69,11 @@ type job struct {
 	reserveMu sync.Mutex
 	reserved  map[string]bool
 
-	doneFiles    atomic.Int64
-	failed       atomic.Int64
-	skipped      atomic.Int64
+	doneFiles    int
+	failed       int
+	skipped      int
 	doneBytes    atomic.Int64
-	skippedBytes atomic.Int64
+	skippedBytes int64
 }
 
 // JobInfo is a point-in-time snapshot for the UI.
@@ -94,8 +104,8 @@ func NewManager(workers int) *Manager {
 	return NewManagerWithOptions(workers, true)
 }
 
-// NewManagerWithOptions creates a transfer manager with explicit worker count
-// and atomic temp+rename toggle.
+// NewManagerWithOptions controls concurrency and staging of new local files.
+// Remote destinations and overwrites always use a temporary file.
 func NewManagerWithOptions(workers int, atomicWrites bool) *Manager {
 	if workers < 1 {
 		workers = 1
@@ -106,6 +116,7 @@ func NewManagerWithOptions(workers int, atomicWrites bool) *Manager {
 	return &Manager{
 		workers: workers,
 		atomic:  atomicWrites,
+		writing: make(map[writeTarget]*job),
 	}
 }
 
@@ -174,8 +185,75 @@ func (m *Manager) runQueue() {
 }
 
 func (m *Manager) runJob(j *job) {
+	// SFTP calls (even Lstat and Close) can block until the session closes.
+	// Give all workers a single grace period. Keep ownership of the plan and
+	// file handles in the workers until cleanup actually finishes.
+	if len(j.plan.Entries) > 0 && (j.plan.SrcFS.Kind() == "remote" || j.plan.DstFS.Kind() == "remote") {
+		done := make(chan struct{})
+		m.wg.Go(func() {
+			defer close(done)
+			m.transferEntries(j)
+		})
+		select {
+		case <-done:
+		case <-j.ctx.Done():
+			select {
+			case <-done:
+			case <-time.After(300 * time.Millisecond):
+			}
+		}
+	} else {
+		m.transferEntries(j)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch {
+	case j.ctx.Err() != nil:
+		j.state = JobCanceled
+	case j.failed > 0 || j.lastErr != "":
+		j.state = JobFailed
+	default:
+		j.state = JobDone
+	}
+	j.finished = time.Now()
+	j.current = ""
+	m.completed++
+}
+
+func (j *job) releasePlan() {
+	j.plan.Entries = nil
+	j.plan.Conflicts = nil
+	j.plan.SrcFS = nil
+	j.plan.DstFS = nil
+	j.reserved = nil
+	j.activeFiles = nil
+}
+
+type fileOutcome int
+
+const (
+	fileCopied fileOutcome = iota
+	fileSkipped
+	fileFailed
+)
+
+// Check every ancestor even if a plan omits an intermediate directory.
+func blockedBy(rel string, blocked map[string]fileOutcome) (fileOutcome, bool) {
+	if len(blocked) > 0 {
+		for dir := path.Dir(rel); dir != "." && dir != "/"; dir = path.Dir(dir) {
+			if reason, ok := blocked[dir]; ok {
+				return reason, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func (m *Manager) transferEntries(j *job) {
+	defer j.releasePlan()
 	plan := j.plan
-	skippedDirs := make(map[string]bool)
+	blockedDirs := make(map[string]fileOutcome)
 	dirRenames := make(map[string]string)
 
 	// Create directories first. Existing directories merge; non-directory
@@ -184,26 +262,24 @@ func (m *Manager) runJob(j *job) {
 		if !entry.IsDir {
 			continue
 		}
-		if err := j.ctx.Err(); err != nil {
-			m.finishJob(j, JobCanceled, "")
+		if j.ctx.Err() != nil {
 			return
 		}
-		if hasSkippedAncestor(entry.RelPath, skippedDirs) {
-			skippedDirs[entry.RelPath] = true
+		if _, blocked := blockedBy(entry.RelPath, blockedDirs); blocked {
 			continue
 		}
 		skip, err := j.prepareDirectory(entry, dirRenames)
+		// Propagate the reason to descendants without traversing a rejected
+		// directory or replacing the original mkdir error with child errors.
 		if err != nil {
-			if j.ctx.Err() != nil {
-				m.finishJob(j, JobCanceled, "")
-				return
+			blockedDirs[entry.RelPath] = fileFailed
+			m.mu.Lock()
+			if j.ctx.Err() == nil {
+				j.lastErr = fmt.Sprintf("mkdir %s: %v", entry.RelPath, err)
 			}
-			m.setJobError(j, fmt.Sprintf("mkdir %s: %v", entry.RelPath, err))
-		}
-		// Never let a failed parent (including a symlink) through to the
-		// file workers, even if the rest of the job can continue.
-		if skip || err != nil {
-			skippedDirs[entry.RelPath] = true
+			m.mu.Unlock()
+		} else if skip {
+			blockedDirs[entry.RelPath] = fileSkipped
 		}
 	}
 
@@ -226,10 +302,11 @@ func (m *Manager) runJob(j *job) {
 		if entry.IsDir {
 			continue
 		}
-		if hasSkippedAncestor(entry.RelPath, skippedDirs) {
-			j.skipped.Add(1)
-			j.doneFiles.Add(1)
-			j.skippedBytes.Add(entry.Size)
+		if j.ctx.Err() != nil {
+			break
+		}
+		if outcome, blocked := blockedBy(entry.RelPath, blockedDirs); blocked {
+			m.finishFile(j, entry, outcome, nil)
 			continue
 		}
 		if mappedRel := applyDirRenames(entry.RelPath, dirRenames); mappedRel != entry.RelPath {
@@ -239,27 +316,10 @@ func (m *Manager) runJob(j *job) {
 		select {
 		case tasks <- entry:
 		case <-j.ctx.Done():
-			close(tasks)
-			wg.Wait()
-			m.finishJob(j, JobCanceled, "")
-			return
 		}
 	}
 	close(tasks)
 	wg.Wait()
-
-	if j.ctx.Err() != nil {
-		m.finishJob(j, JobCanceled, "")
-		return
-	}
-	m.mu.Lock()
-	errText := j.lastErr
-	m.mu.Unlock()
-	if j.failed.Load() > 0 || errText != "" {
-		m.finishJob(j, JobFailed, errText)
-		return
-	}
-	m.finishJob(j, JobDone, "")
 }
 
 func (j *job) prepareDirectory(entry Entry, renames map[string]string) (skip bool, err error) {
@@ -285,24 +345,11 @@ func (j *job) prepareDirectory(entry Entry, renames map[string]string) (skip boo
 	default:
 		return false, errors.New("destination exists as a non-directory")
 	}
-	return false, dst.Mkdir(j.ctx, target, entry.Mode.Perm())
-}
-
-func hasSkippedAncestor(rel string, skippedDirs map[string]bool) bool {
-	if len(skippedDirs) == 0 {
-		return false
+	mode := entry.Mode.Perm()
+	if mode == 0 {
+		mode = 0o755
 	}
-	cur := rel
-	for {
-		if skippedDirs[cur] {
-			return true
-		}
-		parent := path.Dir(cur)
-		if parent == "." || parent == "/" || parent == cur {
-			return false
-		}
-		cur = parent
-	}
+	return false, dst.Mkdir(j.ctx, target, mode)
 }
 
 func applyDirRenames(rel string, dirRenames map[string]string) string {
@@ -329,26 +376,25 @@ func applyDirRenames(rel string, dirRenames map[string]string) string {
 }
 
 func (m *Manager) copyEntry(j *job, entry Entry) {
-	m.beginFile(j, entry.RelPath)
+	if err := m.beginFile(j, entry); err != nil {
+		m.finishFile(j, entry, fileFailed, err)
+		return
+	}
 	defer m.endFile(j, entry.RelPath)
 
 	dst, err := j.resolveDestination(entry)
 	if err == nil {
 		if dst.skip || (sameFilesystem(j.plan.SrcFS, j.plan.DstFS) && cleanPOSIX(entry.SrcPath) == cleanPOSIX(dst.path)) {
-			j.skipped.Add(1)
-			j.doneFiles.Add(1)
-			j.skippedBytes.Add(entry.Size)
+			m.finishFile(j, entry, fileSkipped, nil)
 			return
 		}
 		err = m.copyFile(j, entry, dst)
 	}
 	if err != nil {
-		if j.ctx.Err() == nil && !errors.Is(err, context.Canceled) {
-			m.recordFailure(j, entry, err)
-		}
+		m.finishFile(j, entry, fileFailed, err)
 		return
 	}
-	j.doneFiles.Add(1)
+	m.finishFile(j, entry, fileCopied, nil)
 }
 
 type destination struct {
@@ -361,12 +407,15 @@ func (j *job) resolveDestination(entry Entry) (destination, error) {
 	j.reserveMu.Lock()
 	defer j.reserveMu.Unlock()
 
+	if err := j.ctx.Err(); err != nil {
+		return destination{}, err
+	}
 	dst := destination{path: entry.DstPath}
 	info, err := j.plan.DstFS.Lstat(j.ctx, dst.path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return destination{}, err
 	}
-	if err == nil && info.IsDir {
+	if err == nil && info.IsDir && !info.IsSymlink {
 		return destination{}, errors.New("destination is a directory")
 	}
 	if err == nil || j.reserved[dst.path] {
@@ -388,18 +437,44 @@ func (j *job) resolveDestination(entry Entry) (destination, error) {
 	return dst, nil
 }
 
+// An already dispatched rename cannot be recalled. Reserve the final path
+// until the result is known, even if cancellation releases the queue.
+// Two SSH aliases may refer to the same server.
+func (m *Manager) claimTarget(j *job, name string) (func(), error) {
+	key := writeTarget{j.plan.DstFS.Kind(), cleanPOSIX(name)}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := j.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if m.writing[key] != nil {
+		return nil, key.pendingError()
+	}
+	m.writing[key] = j
+	return func() {
+		m.mu.Lock()
+		delete(m.writing, key)
+		m.mu.Unlock()
+	}, nil
+}
+
 func (m *Manager) copyFile(j *job, entry Entry, dst destination) error {
 	ctx, fs := j.ctx, j.plan.DstFS
-	// Independent sessions may refer to the same file. Never truncate an
-	// existing destination, even when new files are configured for direct I/O.
-	target := dst.path
-	if m.atomic || dst.replace {
-		target = tempPath(fs, fs.Parent(dst.path))
-	}
-
 	src, err := j.plan.SrcFS.Open(ctx, entry.SrcPath)
 	if err != nil {
 		return err
+	}
+	// A late remote cleanup must only ever remove this transfer's private file.
+	target := dst.path
+	if m.atomic || dst.replace || fs.Kind() == "remote" {
+		target = tempPath(fs, fs.Parent(dst.path))
+	} else {
+		release, err := m.claimTarget(j, dst.path)
+		if err != nil {
+			_ = src.Close()
+			return err
+		}
+		defer release()
 	}
 	mode := entry.Mode
 	if mode == 0 {
@@ -410,38 +485,33 @@ func (m *Manager) copyFile(j *job, entry Entry, dst destination) error {
 		_ = src.Close()
 		return err
 	}
-	// Create is exclusive, so cleanup only touches a file this job created.
 	committed := false
+	cleanup := sync.OnceFunc(func() { _ = fs.Remove(context.Background(), target) })
 	defer func() {
-		if committed {
-			return
-		}
-		cleanup := func() error { return fs.Remove(context.Background(), target) }
-		if fs.Kind() == "remote" {
-			// An unresponsive server may also block the remove request.
-			_ = m.awaitRemoteIO(ctx, cleanup)
-		} else {
-			_ = cleanup()
+		if !committed {
+			cleanup()
 		}
 	}()
 
-	stream := func() error { return j.streamAndClose(src, out, entry.Size) }
-	if j.plan.SrcFS.Kind() == "remote" || fs.Kind() == "remote" {
-		err = m.awaitRemoteIO(ctx, stream)
-	} else {
-		err = stream()
-	}
-	if err != nil {
+	if err := j.streamAndClose(src, out, entry.Size, cleanup); err != nil {
 		return err
 	}
 	info, err := fs.Lstat(ctx, target)
 	if err != nil {
 		return err
 	}
-	if !info.Mode.IsRegular() || info.IsSymlink || info.Size != entry.Size {
+	if info.IsSymlink || !info.Mode.IsRegular() {
+		return fmt.Errorf("destination verification failed: %s is not a regular file", target)
+	}
+	if info.Size != entry.Size {
 		return fmt.Errorf("destination verification failed: got %d bytes, expected %d", info.Size, entry.Size)
 	}
 	if target != dst.path {
+		release, err := m.claimTarget(j, dst.path)
+		if err != nil {
+			return err
+		}
+		defer release()
 		if err := fs.Rename(ctx, target, dst.path); err != nil {
 			return err
 		}
@@ -450,31 +520,18 @@ func (m *Manager) copyFile(j *job, entry Entry, dst destination) error {
 	return nil
 }
 
-// pkg/sftp holds a file mutex while waiting for replies. File.Close cannot
-// interrupt such a request. On cancellation, let the queue advance after a
-// grace period, but track the outstanding I/O until shutdown closes the pipes.
-// Only stream and cleanup operations may outlive a job, never the final rename.
-func (m *Manager) awaitRemoteIO(ctx context.Context, op func() error) error {
-	done := make(chan error, 1)
-	m.wg.Go(func() { done <- op() })
-	select {
-	case err := <-done:
-		return err
-	case <-ctx.Done():
-		select {
-		case <-done:
-		case <-time.After(300 * time.Millisecond):
-		}
-		return ctx.Err()
-	}
-}
-
-// This may unwind after finishJob releases the plan. Only use the owned
-// handles, immutable context and atomic progress counter here.
-func (j *job) streamAndClose(src io.ReadCloser, dst io.WriteCloser, expected int64) error {
+func (j *job) streamAndClose(src io.ReadCloser, dst io.WriteCloser, expected int64, cleanup func()) error {
 	ctx := j.ctx
 	closeSrc := sync.OnceFunc(func() { _ = src.Close() })
-	closeDst := sync.OnceValue(dst.Close)
+	closeDst := sync.OnceValue(func() error {
+		err := dst.Close()
+		// A remote read can remain blocked after the local writer closes.
+		// Remove partial downloads now and never unlink that path again.
+		if ctx.Err() != nil && j.plan.DstFS.Kind() == "local" {
+			cleanup()
+		}
+		return err
+	})
 	stopSrc := context.AfterFunc(ctx, closeSrc)
 	stopDst := context.AfterFunc(ctx, func() { _ = closeDst() })
 	defer stopSrc()
@@ -539,17 +596,40 @@ func splitStemExt(base string) (stem, ext string) {
 	return stem, ext
 }
 
-func (m *Manager) recordFailure(j *job, entry Entry, err error) {
-	j.failed.Add(1)
-	j.doneFiles.Add(1)
-	m.setJobError(j, fmt.Sprintf("%s: %v", entry.RelPath, err))
+func (m *Manager) finishFile(j *job, entry Entry, outcome fileOutcome, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if j.ctx.Err() != nil {
+		return
+	}
+	j.doneFiles++
+	switch outcome {
+	case fileSkipped:
+		j.skipped++
+		j.skippedBytes += entry.Size
+	case fileFailed:
+		j.failed++
+		if err != nil {
+			j.lastErr = fmt.Sprintf("%s: %v", entry.RelPath, err)
+		}
+	}
 }
 
-func (m *Manager) beginFile(j *job, rel string) {
+func (m *Manager) beginFile(j *job, entry Entry) error {
 	m.mu.Lock()
-	j.activeFiles[rel] = struct{}{}
-	j.current = rel
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	if err := j.ctx.Err(); err != nil {
+		return err
+	}
+	// A previous job may still be renaming a file. Don't issue another
+	// request to the stalled server or make a decision on stale metadata.
+	key := writeTarget{j.plan.DstFS.Kind(), cleanPOSIX(entry.DstPath)}
+	if owner := m.writing[key]; owner != nil && owner != j {
+		return key.pendingError()
+	}
+	j.activeFiles[entry.RelPath] = struct{}{}
+	j.current = entry.RelPath
+	return nil
 }
 
 func (m *Manager) endFile(j *job, rel string) {
@@ -563,35 +643,6 @@ func (m *Manager) endFile(j *job, rel string) {
 		}
 	}
 	m.mu.Unlock()
-}
-
-func (m *Manager) setJobError(j *job, msg string) {
-	m.mu.Lock()
-	j.lastErr = msg
-	m.mu.Unlock()
-}
-
-func (m *Manager) finishJob(j *job, state JobState, errText string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	j.state = state
-	j.finished = time.Now()
-	j.current = ""
-	j.activeFiles = nil
-	if errText != "" {
-		j.lastErr = errText
-	}
-	if j.started.IsZero() {
-		j.started = j.finished
-	}
-	// Release references to the entry list and filesystem handles once done.
-	if j.plan != nil {
-		j.plan.Entries = nil
-		j.plan.Conflicts = nil
-		j.plan.SrcFS = nil
-		j.plan.DstFS = nil
-	}
-	m.completed++
 }
 
 // CompletedCount returns the total number of jobs that have reached a terminal state.
@@ -609,7 +660,7 @@ func (m *Manager) Snapshot() []JobInfo {
 	now := time.Now()
 	for _, j := range m.jobs {
 		doneBytes := j.doneBytes.Load()
-		skippedBytes := j.skippedBytes.Load()
+		skippedBytes := j.skippedBytes
 		info := JobInfo{
 			ID:          j.id,
 			Direction:   j.plan.Direction,
@@ -618,9 +669,9 @@ func (m *Manager) Snapshot() []JobInfo {
 			Destination: j.plan.DstDir,
 			State:       j.state,
 			TotalFiles:  j.plan.TotalFiles,
-			DoneFiles:   int(j.doneFiles.Load()),
-			Failed:      int(j.failed.Load()),
-			Skipped:     int(j.skipped.Load()),
+			DoneFiles:   j.doneFiles,
+			Failed:      j.failed,
+			Skipped:     j.skipped,
 			TotalBytes:  j.plan.TotalBytes,
 			DoneBytes:   doneBytes,
 			Current:     j.current,
@@ -630,7 +681,7 @@ func (m *Manager) Snapshot() []JobInfo {
 		if j.plan.TotalBytes > 0 {
 			info.Percent = float64(doneBytes+skippedBytes) / float64(j.plan.TotalBytes) * 100
 		} else if j.plan.TotalFiles > 0 {
-			info.Percent = float64(info.DoneFiles) / float64(j.plan.TotalFiles) * 100
+			info.Percent = float64(info.DoneFiles-info.Failed) / float64(j.plan.TotalFiles) * 100
 		}
 		if info.Percent < 0 {
 			info.Percent = 0
@@ -683,6 +734,7 @@ func (m *Manager) Cancel(id string) {
 		}
 		j.cancel()
 		if j.state == JobQueued {
+			j.releasePlan()
 			j.state = JobCanceled
 			j.finished = time.Now()
 			m.completed++
@@ -698,6 +750,7 @@ func (m *Manager) CancelAll() {
 	for _, j := range m.jobs {
 		j.cancel()
 		if j.state == JobQueued {
+			j.releasePlan()
 			j.state = JobCanceled
 			j.finished = now
 			m.completed++

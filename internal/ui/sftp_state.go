@@ -110,6 +110,7 @@ type sftpState struct {
 	lastCompleted  int
 
 	closeConfirm bool
+	closing      <-chan struct{}
 }
 
 type sideReadyMsg struct {
@@ -554,12 +555,10 @@ func (m *Model) chooseSide(side paneID, choice sideChoice) tea.Cmd {
 	st.connectGen++
 	gen := st.connectGen
 
-	var cleanupCmd tea.Cmd
-	if oldSession != nil || (m.master != nil && oldAlias != "" && (choice.Local || oldAlias != choice.Host.Alias)) {
-		master := m.master
-		closeMaster := m.master != nil && oldAlias != "" && (choice.Local || oldAlias != choice.Host.Alias)
-		cleanupCmd = closeResourcesCmd(oldSession, master, oldAlias, closeMaster)
+	if !choice.Local && oldAlias == choice.Host.Alias {
+		oldAlias = "" // Reuse this master.
 	}
+	s.closeResources(oldSession, m.master, oldAlias)
 
 	if choice.Local {
 		st.status = sideReady
@@ -567,8 +566,7 @@ func (m *Model) chooseSide(side paneID, choice sideChoice) tea.Cmd {
 		startPath := localStartPath(m.cfg.SFTP.LocalStart, home)
 		st.pane = newPane(vfs.NewLocal(), startPath)
 		st.pane.height = m.sftpPaneBodyHeight(m.height)
-		loadCmd := m.beginPaneLoad(side, startPath, false)
-		return batchNonNil(cleanupCmd, loadCmd)
+		return m.beginPaneLoad(side, startPath, false)
 	}
 
 	st.status = sideConnecting
@@ -578,21 +576,38 @@ func (m *Model) chooseSide(side paneID, choice sideChoice) tea.Cmd {
 	if err := m.ensureMaster(); err != nil {
 		st.status = sideError
 		st.err = err.Error()
-		return cleanupCmd
+		return nil
 	}
-	return batchNonNil(cleanupCmd, m.openSideCmd(side, gen, choice.Host))
+	return m.openSideCmd(side, gen, choice.Host)
 }
 
-func closeResourcesCmd(sess *sftpsession.Session, master *openssh.Manager, alias string, closeMaster bool) tea.Cmd {
-	return func() tea.Msg {
+// Start cleanup here so an immediate quit cannot discard an unstarted tea.Cmd.
+// Reopening a master and exiting both wait for previously detached sessions.
+func (s *sftpState) startCleanup(cleanup func()) {
+	previous := s.closing
+	done := make(chan struct{})
+	s.closing = done
+	go func() {
+		defer close(done)
+		if previous != nil {
+			<-previous
+		}
+		cleanup()
+	}()
+}
+
+func (s *sftpState) closeResources(sess *sftpsession.Session, master *openssh.Manager, alias string) {
+	if sess == nil && (master == nil || alias == "") {
+		return
+	}
+	s.startCleanup(func() {
 		if sess != nil {
 			_ = sess.Close()
 		}
-		if closeMaster && master != nil && alias != "" {
+		if master != nil && alias != "" {
 			_ = master.Close(alias)
 		}
-		return nil
-	}
+	})
 }
 
 func batchNonNil(cmds ...tea.Cmd) tea.Cmd {
@@ -613,7 +628,11 @@ func batchNonNil(cmds ...tea.Cmd) tea.Cmd {
 
 func (m Model) openSideCmd(side paneID, gen int, entry host.Entry) tea.Cmd {
 	master := m.master
+	closing := m.sftp.closing
 	return func() tea.Msg {
+		if closing != nil {
+			<-closing
+		}
 		if master == nil {
 			return sideFailMsg{side: side, gen: gen, err: fmt.Errorf("ssh master is not available")}
 		}
@@ -871,9 +890,7 @@ func (m *Model) closeSide(id paneID) tea.Cmd {
 	s.pendingPlan = nil
 	s.showConflict = false
 
-	if oldSession != nil || (m.master != nil && oldAlias != "") {
-		return closeResourcesCmd(oldSession, m.master, oldAlias, true)
-	}
+	s.closeResources(oldSession, m.master, oldAlias)
 	return nil
 }
 
@@ -925,7 +942,7 @@ func (m *Model) closeSFTPSession(force bool) tea.Cmd {
 	if oldTransfers == nil && leftSess == nil && rightSess == nil && leftAlias == "" && rightAlias == "" {
 		return nil
 	}
-	return func() tea.Msg {
+	s.startCleanup(func() {
 		shutdownSFTP(oldTransfers, leftSess, rightSess)
 		if master != nil {
 			if leftAlias != "" {
@@ -935,8 +952,8 @@ func (m *Model) closeSFTPSession(force bool) tea.Cmd {
 				_ = master.Close(rightAlias)
 			}
 		}
-		return nil
-	}
+	})
+	return nil
 }
 
 // Let canceled workers remove their temporary files over a live connection.

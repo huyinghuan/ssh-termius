@@ -128,7 +128,7 @@ func (r *Remote) Rename(ctx context.Context, oldPath, newPath string) error {
 	// A server may allow unlink but reject rename. Never remove the original
 	// to emulate replacement when atomic replacement is unavailable.
 	if err := r.client.Rename(oldPath, newPath); err != nil {
-		return fmt.Errorf("rename %s to %s (server lacks POSIX rename): %w", oldPath, newPath, err)
+		return fmt.Errorf("rename %s to %s: %w", oldPath, newPath, err)
 	}
 	return nil
 }

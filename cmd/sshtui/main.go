@@ -12,6 +12,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"sshtui"
 	"sshtui/internal/appconfig"
 	"sshtui/internal/host"
 	"sshtui/internal/launcher"
@@ -19,7 +20,7 @@ import (
 	"sshtui/internal/ui"
 )
 
-var version = "0.1.3"
+var version = sshtui.Version()
 
 type options struct {
 	configPath string

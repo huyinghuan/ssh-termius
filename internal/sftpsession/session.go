@@ -68,6 +68,9 @@ func openCommand(ctx context.Context, cmd *exec.Cmd, entry host.Entry) (*Session
 	cmd.Stdin = stdinR
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderr
+	// A helper can inherit stderr and keep the copy goroutine alive after
+	// ssh exits. Bound the drain so cmd.Wait can finish during cancellation.
+	cmd.WaitDelay = 500 * time.Millisecond
 
 	if err := cmd.Start(); err != nil {
 		_ = stdinR.Close()

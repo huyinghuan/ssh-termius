@@ -69,16 +69,17 @@ func TestOpenCommandHandshakeFailureCapturesStderr(t *testing.T) {
 }
 
 func TestOpenCommandCancelUnwindsCleanly(t *testing.T) {
-	// Subprocess blocks waiting for stdin EOF or kill without replying to SFTP init.
-	cmd := exec.Command("sh", "-c", "sleep 30")
+	// Force a separate child to inherit stderr, even on shells that would
+	// otherwise replace themselves with the last command.
+	cmd := exec.Command("sh", "-c", "sleep 5 & wait")
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 
 	start := time.Now()
 	_, err := openCommand(ctx, cmd, host.Entry{Alias: "hang"})
 	elapsed := time.Since(start)
-	if err == nil {
-		t.Fatal("expected cancellation error")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected handshake cancellation, got %v", err)
 	}
 	if elapsed > 3*time.Second {
 		t.Fatalf("cancel took too long: %v", elapsed)
